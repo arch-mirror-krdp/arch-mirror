@@ -5,3 +5,5 @@
 # AUR PKGBUILDs are untrusted code; they are built unprivileged in throwaway containers,
 # but review what you add here.
 visual-studio-code-bin
+python2
+sysbox-ce-bin
