@@ -49,6 +49,21 @@ Run a sync now: `sudo systemctl start arch-mirror` and follow it with
 Settings are in `/etc/arch-mirror/arch-mirror.conf`. The service writes only under `ROOT`
 (`/srv/arch-mirror`); if you move it, give the `arch-mirror` user write access to the new place.
 
+## Upstream mirrors
+
+`UPSTREAMS` in the config is an ordered list of rsync mirrors; a sync uses the first one that
+delivers a consistent snapshot and falls back to the next on errors. Every mirror must carry all
+repos in `REPOS`, and only some carry the `-debug` repos. A mirror that is behind the current
+snapshot is skipped, so a lagging mirror never rolls the snapshot back (the fastest mirrors are not
+always the most current; the next run catches up).
+
+The shipped list was ranked from one site in Europe. Rank from your host and reorder:
+
+```sh
+arch-mirror rank                       # the configured list
+arch-mirror rank rsync://a/ rsync://b/ # any candidates (the config lists more)
+```
+
 ## Serving
 
 Serve `ROOT/current/` over http with any web server. Clients:
@@ -84,6 +99,10 @@ a PKGBUILD can point its `source=` at an internal git server, or ship its source
 If a package fails to build, the snapshot keeps that package's build from the previous snapshot,
 and the sync still publishes, but the run exits with status 2 so the systemd unit shows as failed.
 Debug packages of these builds land in `[aur]` too.
+
+Each build gets a higher `pkgrel` than the last (`pkgrel=1` becomes `1.<build time>`), so
+`pacman -Syu` on the clients installs the rebuild made against their new snapshot instead of
+keeping one built against older libraries.
 
 AUR PKGBUILDs are code from strangers. They run as an unprivileged user in a container, but
 the container has network access and the host's docker daemon starts it: review what you list.
