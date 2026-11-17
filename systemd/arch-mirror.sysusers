@@ -1,0 +1,2 @@
+u arch-mirror - "Arch Linux mirror" /srv/arch-mirror
+m arch-mirror docker

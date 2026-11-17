@@ -1,0 +1,237 @@
+#!/bin/bash
+# arch-mirror: consistent snapshots of the full Arch repos, plus AUR packages built against each one.
+#
+#   arch-mirror sync                 new snapshot from upstream + AUR rebuild (what the timer runs)
+#   arch-mirror export BASE|full OUT what a mirror at snapshot BASE lacks, into OUT/<stamp>/
+#   arch-mirror apply DELTA          rebuild + verify a snapshot from an export (offline side)
+#   arch-mirror status               current snapshot and the ones kept
+#
+# ROOT/snapshots/<stamp>/ are complete repo trees; serve ROOT/current (a symlink) over http.
+# <stamp> is upstream's `lastupdate`, so every mirror names the same state the same way.
+# Unchanged files are hardlinked between snapshots, so each one costs only what changed.
+# Snapshots are never modified after publishing, and `current` switches only after every file
+# matches the sha256 in its repo database: clients never see a half-updated mirror.
+# Settings: /etc/arch-mirror/arch-mirror.conf (environment variables override it).
+set -euo pipefail
+CONF=${ARCH_MIRROR_CONF:-/etc/arch-mirror/arch-mirror.conf}
+[ -r "$CONF" ] && . "$CONF"
+: "${ROOT:=/srv/arch-mirror}"
+: "${UPSTREAM:=rsync://mirrors.kernel.org/archlinux}"
+: "${REPOS:=core extra multilib core-debug extra-debug multilib-debug}"
+: "${KEEP:=3}"
+: "${AUR_LIST:=/etc/arch-mirror/aur-packages}"
+: "${PKGBUILD_DIR:=/etc/arch-mirror/pkgbuilds}"
+: "${DOCKER:=docker}"
+: "${BUILDER_BASE:=docker.io/archlinux/archlinux:base-devel}"
+: "${AUR_URL:=https://aur.archlinux.org}"
+
+log() { echo "arch-mirror: $*" >&2; }
+put() { rm -f "$1"; cat > "$1"; }   # replace, never write through: the file may be a hardlink into an older snapshot
+
+verify() {  # DIR: every repo in DIR/REPOS has its db, and every file a db lists has the db's sha256
+  local r d bad=""
+  for r in $(cat "$1/REPOS"); do
+    d=$1/$r/os/x86_64
+    tar -tf "$d/$r.db" >/dev/null 2>&1 || { bad+="missing or unreadable db $r"$'\n'; continue; }
+    tar -xOf "$d/$r.db" --wildcards '*/desc' 2>/dev/null | awk -v d="$d" '
+      /^%FILENAME%$/ {getline f} /^%SHA256SUM%$/ {getline s; print s "  " d "/" f}'
+  done > "$1/.sums"
+  bad+=$(sha256sum -c --quiet "$1/.sums" 2>/dev/null | sed -n 's/: FAILED.*$//p' || true)
+  rm -f "$1/.sums"
+  [ -z "${bad//$'\n'/}" ] && return 0
+  echo "$bad" | sed '/^$/d; s/^/  bad or missing: /' >&2
+  echo "$bad" | grep -v '^missing or unreadable db' | xargs -r -d '\n' rm -f   # refetched by the next pass
+  return 1
+}
+
+start() {  # DIR: hardlinked copy of current (rsync and cp replace files, never edit them in place)
+  rm -rf "$1"; mkdir -p "$1"
+  [ -e "$ROOT/current" ] && cp -al "$ROOT/current/." "$1/"
+  return 0
+}
+
+# Snapshot id = upstream stamp, or <stamp>r2, r3... when the same upstream state is rebuilt
+# (AUR list or a local PKGBUILD changed). Published snapshots are never replaced.
+cur_id() { if [ -e "$ROOT/current" ]; then basename "$(readlink "$ROOT/current")"; else echo none; fi; }
+
+publish() {  # DIR STAMP [ID]
+  local id=${3:-$2} n=2 s
+  [ -n "${3:-}" ] || while [ -e "$ROOT/snapshots/$id" ]; do id=${2}r$n; n=$((n + 1)); done
+  s=$ROOT/snapshots/$id
+  echo "$2" | put "$1/lastupdate"
+  rm -rf "$s"; mv "$1" "$s"
+  ln -sfn "snapshots/$id" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
+  ls -1 "$ROOT/snapshots" | sort -V | head -n -"$KEEP" | sed "s|^|$ROOT/snapshots/|" | xargs -r rm -rf
+  log "current = $id (upstream $(date -ud @"$2")), $(du -sh "$s" | cut -f1) total in $s"
+}
+
+aur_list() { [ -r "$AUR_LIST" ] && sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$AUR_LIST" || true; }
+aur_state() {  # the list, plus a hash of every local PKGBUILD directory's contents
+  local p
+  for p in $(aur_list); do
+    case $p in local:*) echo "$p $(cd "$PKGBUILD_DIR/${p#local:}" 2>/dev/null && find . -type f -print0 | sort -z \
+                          | xargs -0r sha256sum | sha256sum | cut -c1-16)" ;; *) echo "$p" ;; esac
+  done
+}
+
+# Build every package in AUR_LIST, in order, in containers that see only snapshot DIR's repos.
+# Writes DIR/aur/os/x86_64; a package that fails to build keeps its build from the previous snapshot.
+# Returns 1 if any package failed.
+build_aur() {
+  local dir=$1 out=$1/aur/os/x86_64 prev=$ROOT/current/aur/os/x86_64
+  local img=arch-mirror-builder:$2 failed="" p n src repos="" r
+  rm -rf "$1/aur"; mkdir -p "$out"
+  for r in $(cat "$dir/REPOS"); do case $r in *-debug) ;; *) repos+="$r " ;; esac; done
+
+  # one base image per snapshot: the builder's own packages are exactly the snapshot's
+  local run=("$DOCKER" run --rm --security-opt label=disable -v "$dir:/repo:ro" -v "$out:/aur")
+  $DOCKER pull -q "$BUILDER_BASE" >/dev/null
+  $DOCKER rm -f arch-mirror-prep >/dev/null 2>&1 || true
+  $DOCKER run --name arch-mirror-prep --security-opt label=disable -v "$dir:/repo:ro" \
+    -e REPOS="$repos" "$BUILDER_BASE" bash -euc '
+      { printf "[options]\nArchitecture = auto\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n"
+        for r in $REPOS; do printf "[%s]\nServer = file:///repo/\$repo/os/\$arch\n" "$r"; done; } > /etc/pacman.conf
+      pacman-key --init >/dev/null 2>&1; pacman-key --populate archlinux >/dev/null 2>&1
+      # keyring first: packages in the snapshot may be signed by keys the base image predates
+      pacman -Sy --noconfirm archlinux-keyring >/dev/null && pacman -Suu --noconfirm >/dev/null
+      useradd -m builder && echo "builder ALL=(ALL) NOPASSWD: /usr/bin/pacman" > /etc/sudoers.d/builder'
+  $DOCKER commit arch-mirror-prep "$img" >/dev/null && $DOCKER rm arch-mirror-prep >/dev/null
+
+  for p in $(aur_list); do
+    n=${p#local:}   # name; also names the .<name>.files list of what it built
+    src=(); [ "$n" = "$p" ] || src=(-v "$PKGBUILD_DIR/$n:/local:ro")
+    if case $n in ''|*/*|.*) true ;; *) false ;; esac; then
+      log "aur: bad entry '$p'"; failed+="$p "
+    elif [ "$n" != "$p" ] && [ ! -f "$PKGBUILD_DIR/$n/PKGBUILD" ]; then
+      log "aur: $p: no $PKGBUILD_DIR/$n/PKGBUILD"; failed+="$p "
+    else
+      log "aur: building $p"
+      # AUR PKGBUILDs are untrusted code: built as an unprivileged user in a throwaway container
+      "${run[@]}" "${src[@]}" -e P="$n" -e AUR_URL="$AUR_URL" -e OWNER="$(id -u):$(id -g)" "$img" bash -euc '
+        # packages built earlier in this run, for AUR packages that depend on them
+        [ -f /aur/aur.db ] && printf "[aur]\nSigLevel = Optional TrustAll\nServer = file:///aur\n" >> /etc/pacman.conf && pacman -Sy >/dev/null
+        cd /home/builder
+        if [ -d /local ]; then
+          cp -r /local src && chown -R builder: src
+        else
+          su builder -c "curl -fsSL \"$AUR_URL/cgit/aur.git/snapshot/$P.tar.gz\" | tar -xz && mv \"$P\" src" \
+            && [ -f src/PKGBUILD ] || { echo "$P: not found on the AUR" >&2; exit 1; }
+        fi
+        keys=$(cd src && su builder -c "makepkg --printsrcinfo" | sed -n "s/^\tvalidpgpkeys = //p")
+        [ -z "$keys" ] || su builder -c "gpg -q --recv-keys $keys" >/dev/null 2>&1 || true
+        su builder -c "cd src && makepkg -s --noconfirm >makepkg.log 2>&1" || { tail -40 src/makepkg.log >&2; exit 1; }
+        cp src/*.pkg.tar.zst /aur/
+        (cd src && ls *.pkg.tar.zst) > "/aur/.$P.files"
+        repo-add -q /aur/aur.db.tar.zst src/*.pkg.tar.zst
+        chown -R "$OWNER" /aur' || failed+="$p "
+    fi
+    case " $failed " in *" $p "*)
+      if [ -f "$prev/.$n.files" ]; then
+        log "aur: $p failed, keeping the previous snapshot's build"
+        (cd "$prev" && cp -l $(cat ".$n.files") ".$n.files" "$out/")
+      else
+        log "aur: $p failed and has no previous build"
+      fi ;;
+    esac
+  done
+  # the db from scratch over everything that ended up here (built and carried over)
+  "${run[@]}" -e OWNER="$(id -u):$(id -g)" "$img" bash -euc '
+    rm -f /aur/aur.*; shopt -s nullglob; f=(/aur/*.pkg.tar.zst)
+    if [ ${#f[@]} -gt 0 ]; then repo-add -q /aur/aur.db.tar.zst "${f[@]}"; else tar -czf /aur/aur.db.tar.gz -T /dev/null; ln -s aur.db.tar.gz /aur/aur.db; fi
+    chown -R "$OWNER" /aur'
+  # verify() needs real files, not symlinks, to survive export to filesystems without them
+  (cd "$out" && for f in aur.db aur.files; do [ -L "$f" ] && cp --remove-destination "$(readlink "$f")" "$f"; done; true)
+  $DOCKER image ls --format '{{.Repository}}:{{.Tag}}' | grep '^arch-mirror-builder:' | grep -vx "$img" \
+    | xargs -r "$DOCKER" rmi >/dev/null 2>&1 || true
+  [ -z "$failed" ] || { log "aur: failed: $failed"; return 1; }
+}
+
+cmd_sync() {
+  local new=$ROOT/snapshots/.incoming before after rc pass r aur_rc=0 have=none
+  stamp() { rsync --no-motd "$UPSTREAM/lastupdate" "$ROOT/.lastupdate" && cat "$ROOT/.lastupdate"; }
+  [ -e "$ROOT/current" ] && have=$(cat "$ROOT/current/lastupdate")
+  local state; state=$(aur_state)
+  [ -d "$new" ] || start "$new"   # an interrupted sync continues where it stopped
+  for pass in 1 2 3 4 5 6; do
+    before=$(stamp)
+    if [ "$have" = "$before" ] && [ "$state" = "$(cat "$ROOT/current/.aur-state" 2>/dev/null)" ]; then
+      log "already at upstream state $before"; rm -rf "$new"; return 0
+    fi
+    rc=0
+    for r in $REPOS; do
+      mkdir -p "$new/$r/os/x86_64"
+      # --copy-links: real files instead of symlinks into upstream's pool/
+      # --delay-updates: an aborted pass leaves files in place; the next one picks up from there
+      rsync -rtL --no-motd --delete-delay --delay-updates --partial-dir=.rsync-partial \
+        "$UPSTREAM/$r/os/x86_64/" "$new/$r/os/x86_64/" || rc=$?
+    done
+    after=$(stamp)
+    # 24 = a file vanished upstream mid-pass: upstream moved on, go again
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 24 ] || { log "rsync failed ($rc)"; return 1; }
+    if [ "$rc" -eq 0 ] && [ "$before" = "$after" ]; then
+      echo "$REPOS" | tr ' ' '\n' | sed '/^$/d' | put "$new/REPOS"
+      if verify "$new"; then
+        if [ -n "$(aur_list)" ]; then
+          build_aur "$new" "$after" || aur_rc=2
+          echo aur >> "$new/REPOS"
+          verify "$new" || { log "aur repo failed verification"; return 1; }
+        else
+          rm -rf "$new/aur"
+        fi
+        echo "$state" | put "$new/.aur-state"
+        publish "$new" "$after"
+        return $aur_rc   # published either way; a failed AUR build still marks the run failed
+      fi
+      log "pass $pass: files don't match the databases; retrying"
+    else
+      log "pass $pass: upstream changed during the pass ($before -> $after); retrying"
+    fi
+  done
+  log "no consistent pass after 6 tries; rerun later (it resumes)"; return 1
+}
+
+cmd_export() {
+  local base=${1:?usage: export BASE|full OUT  (BASE = current id of the receiving mirror, from arch-mirror status)}
+  local cur out cmp=()
+  cur=$(cur_id); out=${2:?output dir}/$cur
+  [ "$cur" != none ] || { log "nothing to export yet"; return 1; }
+  [ "$base" = full ] || [ -d "$ROOT/snapshots/$base" ] || { log "no snapshot $base here (raise KEEP?)"; return 1; }
+  [ "$base" = full ] || cmp=(--compare-dest="$ROOT/snapshots/$base/")
+  rm -rf "$out"; mkdir -p "$out/files"
+  rsync -rt "${cmp[@]}" "$ROOT/current/" "$out/files/"   # new or changed files only
+  (cd "$ROOT/current" && find . -type f | sort) > "$out/MANIFEST"
+  echo "$base" > "$out/BASE"
+  cp "$ROOT/current/lastupdate" "$out/STAMP"
+  cp "$0" "$out/arch-mirror"
+  log "$cur from base $base: $(du -sh "$out" | cut -f1) in $out"
+  log "receiving side: arch-mirror apply $out   (or $out/arch-mirror apply $out)"
+}
+
+cmd_apply() {
+  local d=${1:?usage: apply DELTA_DIR} id base have new=$ROOT/snapshots/.incoming
+  d=$(realpath "$d"); id=$(basename "$d"); base=$(cat "$d/BASE"); have=$(cur_id)
+  [ "$have" = "$id" ] && { log "already at $id"; return 0; }
+  [ "$base" = full ] || [ "$base" = "$have" ] || { log "delta needs base $base, this mirror has $have"; return 1; }
+  if [ "$base" = full ]; then rm -rf "$new"; mkdir -p "$new"; else start "$new"; fi
+  cp -a --remove-destination "$d/files/." "$new/"
+  # drop what the new state no longer has (old package versions)
+  (cd "$new" && find . -type f | sort | comm -23 - "$d/MANIFEST" | xargs -r -d '\n' rm -f)
+  verify "$new" || { log "verification failed, current left unchanged"; return 1; }
+  publish "$new" "$(cat "$d/STAMP")" "$id"
+}
+
+cmd_status() {
+  [ -e "$ROOT/current" ] || { echo "no snapshot yet in $ROOT"; return 0; }
+  local s; s=$(cat "$ROOT/current/lastupdate")
+  echo "current: $(cur_id) (upstream $(date -ud @"$s")), repos: $(tr '\n' ' ' < "$ROOT/current/REPOS")"
+  echo "kept:    $(ls -1 "$ROOT/snapshots" | sort -V | tr '\n' ' ')"
+}
+
+mkdir -p "$ROOT/snapshots"
+exec 9>"$ROOT/.lock"
+flock -n 9 || { log "another arch-mirror run holds $ROOT/.lock"; exit 1; }
+cmd=${1:-}; shift || true
+case $cmd in
+  sync|export|apply|status) "cmd_$cmd" "$@" ;;
+  *) sed -n '2,7p' "$0" >&2; exit 1 ;;
+esac

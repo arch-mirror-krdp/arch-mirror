@@ -1,0 +1,7 @@
+# Packages built into the [aur] repo of every snapshot, against that snapshot's packages.
+# One per line, in build order: list a dependency above the packages that need it.
+#   yay              an AUR package
+#   local:my-tool    PKGBUILD_DIR/my-tool/PKGBUILD (default /etc/arch-mirror/pkgbuilds)
+# AUR PKGBUILDs are untrusted code; they are built unprivileged in throwaway containers,
+# but review what you add here.
+visual-studio-code-bin
