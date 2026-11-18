@@ -210,8 +210,8 @@ cmd_sync() {
   log "no mirror in UPSTREAMS could deliver a consistent snapshot; rerun later (it resumes)"; return 1
 }
 
-cmd_rank() {  # [URL...]: checks every repo in REPOS is there, then times extra + extra-debug dbs
-  local m r t0 t1 b tmp ok
+cmd_rank() {  # [URL...]: checks every repo in REPOS is there, then measures steady download speed
+  local m r f a b p tmp ok
   tmp=$(mktemp -d)
   for m in "${@:-$UPSTREAMS}"; do
     m=${m%/}; ok=1
@@ -219,11 +219,16 @@ cmd_rank() {  # [URL...]: checks every repo in REPOS is there, then times extra 
       timeout 60 rsync --no-motd --list-only "$m/$r/os/x86_64/$r.db" >/dev/null 2>&1 || { ok=; echo "     -  lacks $r (or refuses rsync)  $m/"; break; }
     done
     [ -n "$ok" ] || continue
-    rm -f "$tmp"/*; t0=$(date +%s%N)
-    if timeout 120 rsync -qL --no-motd "$m/extra/os/x86_64/extra.db" "$m/extra-debug/os/x86_64/extra-debug.db" "$tmp/" 2>/dev/null; then
-      t1=$(date +%s%N); b=$(cat "$tmp"/* | wc -c)
-      awk -v b="$b" -v ns="$((t1 - t0))" -v m="$m/" 'BEGIN { printf "%6.1f MB/s  %s\n", b / (ns / 1e9) / 1048576, m }'
-    else echo "     -  failed  $m/"; fi
+    # bytes received between second 5 and 25 of the largest debug package: excludes connection setup
+    f=$(timeout 120 rsync -L --no-motd --list-only "$m/extra-debug/os/x86_64/" 2>/dev/null |
+      awk '/\.pkg\.tar\.zst$/ { gsub(",", "", $2); print $2, $NF }' | sort -n | tail -1 | cut -d' ' -f2)
+    [ -n "$f" ] || { echo "     -  failed  $m/"; continue; }
+    rm -f "$tmp/f"
+    rsync -L --no-motd --inplace --timeout=15 "$m/extra-debug/os/x86_64/$f" "$tmp/f" 2>/dev/null & p=$!
+    sleep 5; a=$(stat -c %s "$tmp/f" 2>/dev/null || echo 0)
+    sleep 20; b=$(stat -c %s "$tmp/f" 2>/dev/null || echo 0)
+    kill "$p" 2>/dev/null; wait "$p" 2>/dev/null || true
+    awk -v a="$a" -v b="$b" -v m="$m/" 'BEGIN { r = (b - a) / 20 / 1e6; printf "%6.1f MB/s %5.0f Mbps  %s\n", r, r * 8, m }'
   done | sort -rn
   rm -rf "$tmp"
 }

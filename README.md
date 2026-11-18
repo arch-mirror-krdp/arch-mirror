@@ -57,7 +57,7 @@ repos in `REPOS`, and only some carry the `-debug` repos. A mirror that is behin
 snapshot is skipped, so a lagging mirror never rolls the snapshot back (the fastest mirrors are not
 always the most current; the next run catches up).
 
-The shipped list was ranked from one site in Europe. Rank from your host and reorder:
+The shipped list was ranked from one site. Rank from your host (about 30 s per mirror) and reorder:
 
 ```sh
 arch-mirror rank                       # the configured list
