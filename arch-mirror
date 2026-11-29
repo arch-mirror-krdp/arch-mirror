@@ -70,8 +70,12 @@ aur_list() { [ -r "$AUR_LIST" ] && sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$AUR_
 aur_state() {  # the list, plus a hash of every local PKGBUILD directory's contents
   local p
   for p in $(aur_list); do
-    case $p in local:*) echo "$p $(cd "$PKGBUILD_DIR/${p#local:}" 2>/dev/null && find . -type f -print0 | sort -z \
-                          | xargs -0r sha256sum | sha256sum | cut -c1-16)" ;; *) echo "$p" ;; esac
+    case $p in
+      local:*) echo "$p $(cd "$PKGBUILD_DIR/${p#local:}" 2>/dev/null && find . -type f -print0 | sort -z \
+                 | xargs -0r sha256sum | sha256sum | cut -c1-16)" ;;
+      git:*) u=${p#git:}; echo "$p $(timeout 60 git ls-remote "${u%%::*}" HEAD 2>/dev/null | cut -c1-16)" ;;   # new commits rebuild
+      *) echo "$p" ;;
+    esac
   done
 }
 
@@ -80,7 +84,7 @@ aur_state() {  # the list, plus a hash of every local PKGBUILD directory's conte
 # Returns 1 if any package failed.
 build_aur() {
   local dir=$1 out=$1/aur/os/x86_64 prev=$ROOT/current/aur/os/x86_64
-  local img=arch-mirror-builder:$2 failed="" p n src repos="" r
+  local img=arch-mirror-builder:$2 failed="" p n u src repos="" r
   rm -rf "$1/aur"; mkdir -p "$out"
   for r in $(cat "$dir/REPOS"); do case $r in *-debug) ;; *) repos+="$r " ;; esac; done
 
@@ -95,27 +99,40 @@ build_aur() {
       pacman-key --init >/dev/null 2>&1; pacman-key --populate archlinux >/dev/null 2>&1
       # keyring first: packages in the snapshot may be signed by keys the base image predates
       pacman -Sy --noconfirm archlinux-keyring >/dev/null && pacman -Suu --noconfirm >/dev/null
+      pacman -S --needed --noconfirm git >/dev/null   # git: entries, and VCS sources in PKGBUILDs
       useradd -m builder && echo "builder ALL=(ALL) NOPASSWD: /usr/bin/pacman" > /etc/sudoers.d/builder'
   $DOCKER commit arch-mirror-prep "$img" >/dev/null && $DOCKER rm arch-mirror-prep >/dev/null
 
   for p in $(aur_list); do
-    n=${p#local:}   # name; also names the .<name>.files list of what it built
-    src=(); [ "$n" = "$p" ] || src=(-v "$PKGBUILD_DIR/$n:/local:ro")
+    # n = name; also names the .<name>.files list of what it built
+    src=(); u=
+    case $p in
+      local:*) n=${p#local:}; src=(-v "$PKGBUILD_DIR/$n:/local:ro") ;;
+      git:*) u=${p#git:}; n=${u%%::*}; n=${n%.git}; n=${n##*[/:]} ;;
+      *) n=$p ;;
+    esac
     if case $n in ''|*/*|.*) true ;; *) false ;; esac; then
       log "aur: bad entry '$p'"; failed+="$p "
-    elif [ "$n" != "$p" ] && [ ! -f "$PKGBUILD_DIR/$n/PKGBUILD" ]; then
+    elif [ "${#src[@]}" -gt 0 ] && [ ! -f "$PKGBUILD_DIR/$n/PKGBUILD" ]; then
       log "aur: $p: no $PKGBUILD_DIR/$n/PKGBUILD"; failed+="$p "
     else
       log "aur: building $p"
       # AUR PKGBUILDs are untrusted code: built as an unprivileged user in a throwaway container
       # REL: each rebuild gets a higher pkgrel (1 -> 1.<time>), or pacman on the boxes would see
       # "same version, already installed" and keep the build made against an older snapshot
-      "${run[@]}" "${src[@]}" -e P="$n" -e REL="$(date +%s)" -e AUR_URL="$AUR_URL" -e OWNER="$(id -u):$(id -g)" "$img" bash -euc '
+      "${run[@]}" "${src[@]}" -e P="$n" -e GIT="${u%%::*}" -e SUB="$([ "${u#*::}" = "$u" ] || echo "${u#*::}")" -e REL="$(date +%s)" -e AUR_URL="$AUR_URL" -e OWNER="$(id -u):$(id -g)" "$img" bash -euc '
         # packages built earlier in this run, for AUR packages that depend on them
         [ -f /aur/aur.db ] && printf "[aur]\nSigLevel = Optional TrustAll\nServer = file:///aur\n" >> /etc/pacman.conf && pacman -Sy >/dev/null
         cd /home/builder
         if [ -d /local ]; then
           cp -r /local src && chown -R builder: src
+        elif [ -n "$GIT" ]; then
+          # SUB: a directory with the PKGBUILD, or a script in the repo that writes one to the dir it is given
+          su builder -c "git clone -q \"$GIT\" repo" || { echo "$P: cannot clone $GIT" >&2; exit 1; }
+          if [ -z "$SUB" ]; then mv repo src
+          elif [ -d "repo/$SUB" ]; then mv "repo/$SUB" src
+          else su builder -c "cd repo && \"./$SUB\" /home/builder/src" >&2; fi
+          [ -f src/PKGBUILD ] || { echo "$P: no PKGBUILD from $GIT ${SUB:-(top level)}" >&2; exit 1; }
         else
           su builder -c "curl -fsSL \"$AUR_URL/cgit/aur.git/snapshot/$P.tar.gz\" | tar -xz && mv \"$P\" src" \
             && [ -f src/PKGBUILD ] || { echo "$P: not found on the AUR" >&2; exit 1; }

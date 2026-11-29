@@ -87,7 +87,16 @@ List packages in `/etc/arch-mirror/aur-packages`, one per line:
 ```
 yay                 # from the AUR
 local:my-tool       # from /etc/arch-mirror/pkgbuilds/my-tool/PKGBUILD (and any files next to it)
+git:https://example.com/my-tool.git                 # a git repo with a PKGBUILD at the top
+git:https://example.com/app.git::pkg/arch           # ... in a directory of the repo
+git:https://example.com/app.git::pkg/make-pkgbuild  # ... written by a script in the repo
 ```
+
+`git:` entries clone the repo's default branch inside the build container. After `::` comes a
+directory holding the PKGBUILD, or an executable in the repo that writes a PKGBUILD directory to
+the path it gets as its argument (for a PKGBUILD that packages the repo itself). The entry's name
+in logs is the repo name. A new commit on the default branch triggers a rebuild on the next run
+(checked with `git ls-remote`, so the host needs git).
 
 Each sync builds all of them, in order, against the new snapshot, in throwaway containers whose
 only package source is that snapshot, and publishes them as the snapshot's `[aur]` repo. Builds
@@ -130,5 +139,5 @@ keep the offline mirror's snapshot (`KEEP`, default 3) to export a delta against
 
 ## Dependencies
 
-bash, GNU coreutils/tar/findutils, rsync, util-linux (flock), docker, systemd. Nothing is pinned
-to a version, and the host distribution doesn't matter.
+bash, GNU coreutils/tar/findutils, rsync, util-linux (flock), docker, systemd, and git for
+`git:` entries. Nothing is pinned to a version, and the host distribution doesn't matter.

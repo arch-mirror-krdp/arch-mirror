@@ -2,8 +2,13 @@
 # One per line, in build order: list a dependency above the packages that need it.
 #   yay              an AUR package
 #   local:my-tool    PKGBUILD_DIR/my-tool/PKGBUILD (default /etc/arch-mirror/pkgbuilds)
+#   git:URL          a git repo with a PKGBUILD at the top (default branch)
+#   git:URL::PATH    ... in directory PATH, or written by script PATH (run in the repo, given the
+#                    output dir); the package is named after the repo, a new commit rebuilds it
 # AUR PKGBUILDs are untrusted code; they are built unprivileged in throwaway containers,
 # but review what you add here.
 visual-studio-code-bin
+openssl-1.1
 python2
 sysbox-ce-bin
+git:https://github.com/arch-mirror-krdp/krdp-multimon::packaging/arch/mirror-pkgbuild.sh
