@@ -1,6 +1,6 @@
 [project]
 name = "arch-mirror-downloader"
-version = "0.1.1"
+dynamic = ["version"]  # from the git tag (vX.Y.Z), see [tool.hatch.version]
 description = "Ships consistent Arch Linux repo snapshots, plus AUR builds, as size-limited chunks through a one-way path"
 readme = "README.md"
 license = "MIT"
@@ -17,5 +17,10 @@ arch-mirror-downloader = "arch_mirror_downloader.cli:app"
 Repository = "https://github.com/arch-mirror-krdp/arch-mirror"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+# one tag for both packages at the repo root; no git (e.g. a docker build of this dir) gives 0.0.0
+raw-options = { root = "../..", fallback_version = "0.0.0" }

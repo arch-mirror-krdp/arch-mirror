@@ -1,6 +1,6 @@
 [project]
 name = "arch-mirror-receiver"
-version = "0.1.1"
+dynamic = ["version"]  # from the git tag (vX.Y.Z), see [tool.hatch.version]
 description = "Builds and serves a verified Arch Linux mirror from chunks shipped by arch-mirror-downloader"
 readme = "README.md"
 license = "MIT"
@@ -17,5 +17,10 @@ arch-mirror-receiver = "arch_mirror_receiver.cli:app"
 Repository = "https://github.com/arch-mirror-krdp/arch-mirror"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+# one tag for both packages at the repo root; no git (e.g. a docker build of this dir) gives 0.0.0
+raw-options = { root = "../..", fallback_version = "0.0.0" }
