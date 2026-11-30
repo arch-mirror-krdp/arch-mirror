@@ -16,7 +16,7 @@ from rich.progress import BarColumn, Progress, TextColumn
 from .chunk import State
 from .config import DEFAULT_CONFIG, default_yaml, load
 from .format import parse_db
-from .sync import Downloader, client, human
+from .sync import Downloader, human
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
 ConfigOpt = Annotated[Path, typer.Option("--config", "-c", envvar="ARCH_MIRROR_DOWNLOADER_CONFIG",
@@ -65,49 +65,76 @@ def rank(urls: Annotated[Optional[list[str]], typer.Argument(help="mirrors to te
     cfg = load(config)
     console = Console(stderr=True)
     say = lambda msg: console.print(msg, markup=False, highlight=False, soft_wrap=True)  # noqa: E731
-    big = "extra-debug" if "extra-debug" in cfg.repos else cfg.repos[0]
-    http = client(cfg)
+    # the test file: big enough to outlast the measurement on a fast link
+    big = next((r for r in ("extra-debug", "extra") if r in cfg.repos), cfg.repos[0])
+    # short timeouts: a dead mirror should fail in seconds, not hang the whole ranking
+    http = httpx.Client(headers={"User-Agent": cfg.user_agent}, follow_redirects=True,
+                        timeout=httpx.Timeout(10), transport=httpx.HTTPTransport(retries=1))
     mirrors = [u.rstrip("/") for u in urls or cfg.upstreams]
-    results = []
+    results: list[tuple[float, str]] = []
+    failed: list[tuple[str, str]] = []
+
+    def why(e: httpx.HTTPError) -> str:  # some httpx errors have an empty message
+        if isinstance(e, httpx.HTTPStatusError):
+            return f"HTTP {e.response.status_code}"
+        if isinstance(e, httpx.ReadTimeout):
+            return "stalled: no data for 10 s"
+        if isinstance(e, httpx.ConnectTimeout):
+            return "no answer within 10 s (connect timeout)"
+        return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+
+    def fail(m: str, reason: str) -> None:
+        say(f"  FAILED: {reason}")
+        failed.append((m, reason))
     for n, m in enumerate(mirrors, 1):
         say(f"[{n}/{len(mirrors)}] {m}/")
+        say(f"  checking {', '.join(cfg.repos)}")
         try:
             for r in cfg.repos:
-                http.head(f"{m}/{r}/os/x86_64/{r}.db", timeout=60).raise_for_status()
-        except httpx.HTTPError:
-            say(f"  lacks {r} (or refused), skipped")
+                http.head(f"{m}/{r}/os/x86_64/{r}.db").raise_for_status()
+        except httpx.HTTPError as e:
+            fail(m, f"{r}/os/x86_64/{r}.db: {why(e)}")
             continue
         try:
             with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
-                tmp.write(http.get(f"{m}/{big}/os/x86_64/{big}.db", timeout=120).raise_for_status().content)
+                tmp.write(http.get(f"{m}/{big}/os/x86_64/{big}.db", timeout=httpx.Timeout(10, read=60)).raise_for_status().content)
                 tmp.flush()
                 largest = max(parse_db(Path(tmp.name), big), key=lambda e: e.size)
             say(f"  has every repo; downloading {largest.path.rsplit('/', 1)[-1]} ({human(largest.size)}) for 25 s")
-            # bytes received between second 5 and 25: excludes connection setup and slow start
-            got = 0
+            # steady rate: from second 5 to 25, leaving out connection setup and slow start; a file
+            # that finishes sooner is measured from 30% of its transfer time
+            samples = [(0.0, 0)]
             with Progress(TextColumn("  {task.description}"), BarColumn(), TextColumn("{task.fields[rate]}"),
                           console=console, transient=True, disable=not console.is_terminal) as bar:
-                task = bar.add_task("warming up", total=25, rate="")
+                task = bar.add_task("measuring", total=25, rate="")
                 t0 = time.monotonic()
                 with http.stream("GET", f"{m}/{largest.path}") as resp:
+                    resp.raise_for_status()
                     for b in resp.iter_bytes(1 << 16):
                         t = time.monotonic() - t0
+                        samples.append((t, samples[-1][1] + len(b)))
+                        bar.update(task, completed=t, rate=f"{samples[-1][1] / t / 1e6:.1f} MB/s")
                         if t >= 25:
                             break
-                        if t >= 5:
-                            got += len(b)
-                            bar.update(task, description="measuring", rate=f"{got / (t - 5 or 1) / 1e6:.1f} MB/s")
-                        bar.update(task, completed=t)
         except httpx.HTTPError as e:
-            say(f"  failed: {e}")
+            fail(m, why(e))
             continue
-        rate = got / 20 / 1e6
+        end_t, end_b = samples[-1]
+        warm_t, warm_b = next(x for x in samples if x[0] >= min(5.0, end_t * 0.3))
+        if end_b == 0 or end_t <= warm_t:
+            fail(m, f"no usable data ({human(end_b)} in {end_t:.1f} s)")
+            continue
+        rate = (end_b - warm_b) / (end_t - warm_t) / 1e6
+        if end_t < 25:
+            say(f"  (all {human(end_b)} in {end_t:.1f} s)")
         say(f"  {rate:.1f} MB/s ({rate * 8:.0f} Mbps)")
         results.append((rate, m))
     if results:
         say("fastest first (put them in this order in upstreams):")
     for rate, m in sorted(results, reverse=True):
         print(f"{rate:6.1f} MB/s {rate * 8:5.0f} Mbps  {m}/")
+    for m, reason in failed:
+        print(f"  FAILED ({reason})  {m}/")
 
 
 @app.command("default-config")
