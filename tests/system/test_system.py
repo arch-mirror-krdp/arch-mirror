@@ -74,7 +74,7 @@ def test_core_through_a_one_way_hop(images, work):
     sock = "/var/run/docker.sock"
 
     docker(*run, "-d", "--name", mover, *vol("write"), *vol("read"), "-v", f"{HERE / 'mover.py'}:/mover.py:ro",
-           "docker.io/library/python:3.13-slim", "python", "/mover.py", w["write"], w["read"], SUFFIX,
+           "docker.io/library/python:3.14-slim", "python", "/mover.py", w["write"], w["read"], SUFFIX,
            stdout=subprocess.DEVNULL)
     docker(*run, "-d", "--name", receiver, *vol("read", "ro"), *vol("out"), *vol("conf", "ro"),
            images["receiver"], "watch", "-c", f"{w['conf']}/receiver.yaml", stdout=subprocess.DEVNULL)

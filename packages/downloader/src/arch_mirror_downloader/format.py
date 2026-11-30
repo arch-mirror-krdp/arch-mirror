@@ -61,9 +61,8 @@ def parse_desc(text: str) -> dict[str, str]:
 
 
 def parse_db(db: Path, repo: str) -> list[FileEntry]:
-    """Every package a pacman repo database lists (gzip or plain tar; an empty db yields none)."""
+    """Every package a pacman repo database lists (gzip, zstd or plain tar; an empty db yields none)."""
     out = []
-    # shortcut: no zstd dbs (Python < 3.14 tarfile can't read them); Arch serves gzip dbs
     with tarfile.open(db, "r:*") as t:
         for m in t:
             if m.isfile() and m.name.endswith("/desc"):

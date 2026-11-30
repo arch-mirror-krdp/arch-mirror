@@ -2,7 +2,7 @@
 [project]
 name = "arch-mirror-workspace"
 version = "0"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = []
 
 [dependency-groups]
