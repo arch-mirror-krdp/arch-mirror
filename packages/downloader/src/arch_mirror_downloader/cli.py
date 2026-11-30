@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import fcntl
-import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Annotated, Optional
@@ -11,6 +11,7 @@ from typing import Annotated, Optional
 import httpx
 import typer
 from rich.console import Console
+from rich.progress import BarColumn, Progress, TextColumn
 
 from .chunk import State
 from .config import DEFAULT_CONFIG, default_yaml, load
@@ -62,36 +63,49 @@ def rank(urls: Annotated[Optional[list[str]], typer.Argument(help="mirrors to te
          config: ConfigOpt = DEFAULT_CONFIG) -> None:
     """Which mirrors carry every configured repo, fastest first (about 30 s each)."""
     cfg = load(config)
+    console = Console(stderr=True)
+    say = lambda msg: console.print(msg, markup=False, highlight=False, soft_wrap=True)  # noqa: E731
     big = "extra-debug" if "extra-debug" in cfg.repos else cfg.repos[0]
     http = client(cfg)
+    mirrors = [u.rstrip("/") for u in urls or cfg.upstreams]
     results = []
-    for m in [u.rstrip("/") for u in urls or cfg.upstreams]:
+    for n, m in enumerate(mirrors, 1):
+        say(f"[{n}/{len(mirrors)}] {m}/")
         try:
             for r in cfg.repos:
                 http.head(f"{m}/{r}/os/x86_64/{r}.db", timeout=60).raise_for_status()
         except httpx.HTTPError:
-            print(f"     -  lacks {r}  {m}/", file=sys.stderr)
+            say(f"  lacks {r} (or refused), skipped")
             continue
         try:
-            tmp = cfg.root / ".rank.db"
-            cfg.root.mkdir(parents=True, exist_ok=True)
-            tmp.write_bytes(http.get(f"{m}/{big}/os/x86_64/{big}.db", timeout=120).raise_for_status().content)
-            largest = max(parse_db(tmp, big), key=lambda e: e.size)
-            tmp.unlink()
+            with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+                tmp.write(http.get(f"{m}/{big}/os/x86_64/{big}.db", timeout=120).raise_for_status().content)
+                tmp.flush()
+                largest = max(parse_db(Path(tmp.name), big), key=lambda e: e.size)
+            say(f"  has every repo; downloading {largest.path.rsplit('/', 1)[-1]} ({human(largest.size)}) for 25 s")
             # bytes received between second 5 and 25: excludes connection setup and slow start
             got = 0
-            t0 = time.monotonic()
-            with http.stream("GET", f"{m}/{largest.path}") as resp:
-                for b in resp.iter_bytes(1 << 16):
-                    t = time.monotonic() - t0
-                    if t >= 25:
-                        break
-                    if t >= 5:
-                        got += len(b)
+            with Progress(TextColumn("  {task.description}"), BarColumn(), TextColumn("{task.fields[rate]}"),
+                          console=console, transient=True, disable=not console.is_terminal) as bar:
+                task = bar.add_task("warming up", total=25, rate="")
+                t0 = time.monotonic()
+                with http.stream("GET", f"{m}/{largest.path}") as resp:
+                    for b in resp.iter_bytes(1 << 16):
+                        t = time.monotonic() - t0
+                        if t >= 25:
+                            break
+                        if t >= 5:
+                            got += len(b)
+                            bar.update(task, description="measuring", rate=f"{got / (t - 5 or 1) / 1e6:.1f} MB/s")
+                        bar.update(task, completed=t)
         except httpx.HTTPError as e:
-            print(f"     -  failed ({e})  {m}/", file=sys.stderr)
+            say(f"  failed: {e}")
             continue
-        results.append((got / 20 / 1e6, m))
+        rate = got / 20 / 1e6
+        say(f"  {rate:.1f} MB/s ({rate * 8:.0f} Mbps)")
+        results.append((rate, m))
+    if results:
+        say("fastest first (put them in this order in upstreams):")
     for rate, m in sorted(results, reverse=True):
         print(f"{rate:6.1f} MB/s {rate * 8:5.0f} Mbps  {m}/")
 
