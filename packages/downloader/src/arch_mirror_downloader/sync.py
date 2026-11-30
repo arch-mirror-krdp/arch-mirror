@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import queue
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Iterator
 
 import httpx
 from rich.console import Console
@@ -34,17 +35,6 @@ def human(n: float) -> str:
 def client(cfg: Config) -> httpx.Client:
     return httpx.Client(headers={"User-Agent": cfg.user_agent}, follow_redirects=True,
                         timeout=httpx.Timeout(30, read=120), transport=httpx.HTTPTransport(retries=3))
-
-
-def batches(entries: list[FileEntry], limit: int, count: int = 20) -> Iterator[list[FileEntry]]:
-    b: list[FileEntry] = []
-    for e in entries:
-        if b and (sum(x.size for x in b) + e.size > limit or len(b) >= count):
-            yield b
-            b = []
-        b.append(e)
-    if b:
-        yield b
 
 
 class Downloader:
@@ -101,21 +91,18 @@ class Downloader:
             self.log(f"{m}: upstream changed while fetching the databases ({a} -> {b}); again")
         raise UpstreamError(f"{m}: upstream kept changing")
 
-    def download(self, m: str, batch: list[FileEntry], dest: Path) -> dict[str, FileEntry]:
-        """Each package and its .sig, 5 at a time; returns the good ones (package path -> its .sig entry)."""
-        def one(e: FileEntry) -> tuple[FileEntry, FileEntry | None]:
-            try:
-                if self._get(f"{m}/{e.path}", dest / e.path) != e.sha256:
-                    self.log(f"  bad checksum: {e.path}")
-                    return e, None
-                sig = dest / f"{e.path}.sig"
-                sha = self._get(f"{m}/{e.path}.sig", sig)
-                return e, FileEntry(path=f"{e.path}.sig", sha256=sha, size=sig.stat().st_size, repo=e.repo)
-            except httpx.HTTPError as err:
-                self.log(f"  failed: {e.path}: {err}")
-                return e, None
-        with ThreadPoolExecutor(self.cfg.parallel_downloads) as pool:
-            return {e.path: s for e, s in pool.map(one, batch) if s is not None}
+    def fetch(self, m: str, e: FileEntry, dest: Path) -> FileEntry | None:
+        """One package and its .sig into dest; the .sig's entry if the package matches its sha256."""
+        try:
+            if self._get(f"{m}/{e.path}", dest / e.path) != e.sha256:
+                self.log(f"  bad checksum: {e.path}")
+                return None
+            sig = dest / f"{e.path}.sig"
+            sha = self._get(f"{m}/{e.path}.sig", sig)
+            return FileEntry(path=f"{e.path}.sig", sha256=sha, size=sig.stat().st_size, repo=e.repo)
+        except httpx.HTTPError as err:
+            self.log(f"  failed: {e.path}: {err}")
+            return None
 
     def sync(self) -> int:
         """0 = shipped or nothing new, 2 = shipped with AUR failures, 1 = no upstream could do it."""
@@ -202,27 +189,60 @@ class Downloader:
         raise UpstreamError(f"{m}: no complete pass after 6 tries")
 
     def _move(self, m: str, need: list[FileEntry], total: int, chunk: Chunk, dl: Path) -> int:
-        """Download need in batches into dl and pack each good file (+ .sig) into the chunk."""
-        failed = done = 0
+        """Download need into dl (parallel_downloads at a time) while packing finished files into the
+        chunk, so the network doesn't wait for the disk. At most batch_size bytes sit in dl unpacked."""
+        failed = done = logged = 0
+        budget = threading.Condition()
+        held = 0  # bytes downloading or downloaded, not yet packed
+        stop = False
+        results: queue.Queue = queue.Queue()
+
+        def worker(e: FileEntry) -> None:
+            nonlocal held
+            with budget:
+                budget.wait_for(lambda: stop or held == 0 or held + e.size <= self.cfg.batch_size)
+                if stop:
+                    return
+                held += e.size
+            try:
+                results.put((e, self.fetch(m, e, dl), None))
+            except BaseException as err:  # the packer must hear about it, or it waits forever
+                results.put((e, None, err))
+
+        shutil.rmtree(dl, ignore_errors=True)
         progress = Progress(*Progress.get_default_columns()[:-1], DownloadColumn(), TransferSpeedColumn(),
                             console=self.console, disable=not self.verbose, transient=True)
-        with progress:
-            self._progress, self._task = (progress, progress.add_task("download", total=total)) if self.verbose else (None, None)
-            try:
-                for batch in batches(need, self.cfg.batch_size):
-                    shutil.rmtree(dl, ignore_errors=True)
-                    good = self.download(m, batch, dl)
-                    for e in batch:
-                        if e.path in good:
-                            chunk.add(dl, [e, good[e.path]])
-                            if self.verbose:
-                                self.log(f"  + {e.path}")
-                        else:
-                            failed += 1
-                    done += sum(e.size for e in batch)
-                    if not self.verbose:
+        pool = ThreadPoolExecutor(self.cfg.parallel_downloads)
+        try:
+            with progress:
+                if self.verbose:
+                    self._progress, self._task = progress, progress.add_task("download", total=total)
+                for e in need:
+                    pool.submit(worker, e)
+                for _ in need:
+                    e, sig, err = results.get()
+                    if err:
+                        raise err
+                    if sig:
+                        chunk.add(dl, [e, sig])
+                        if self.verbose:
+                            self.log(f"  + {e.path}")
+                    else:
+                        failed += 1
+                    for p in (dl / e.path, dl / f"{e.path}.sig"):
+                        p.unlink(missing_ok=True)
+                    with budget:
+                        held -= e.size
+                        budget.notify_all()
+                    done += e.size
+                    if not self.verbose and done - logged >= 2**30:  # the journal gets a line per GiB
+                        logged = done
                         self.log(f"[{human(done)} / {human(total)}] chunk at {human(chunk.size)}")
-            finally:
-                self._progress = None
-                shutil.rmtree(dl, ignore_errors=True)
+        finally:
+            with budget:
+                stop = True
+                budget.notify_all()
+            pool.shutdown(wait=True, cancel_futures=True)
+            self._progress = None
+            shutil.rmtree(dl, ignore_errors=True)
         return failed

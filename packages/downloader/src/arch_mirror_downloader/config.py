@@ -45,7 +45,8 @@ class Config(BaseModel):
     chunk_suffix: str = Field(".amc", description="Chunk file name ending; the receiver must match.")
     user_agent: str = Field("pacman/7.0.0 (Linux x86_64) libalpm/15.0.0", description="Downloads identify as this.")
     parallel_downloads: int = Field(5, description="Files downloaded at once.")
-    batch_size: int = Field("1G", description="Downloaded before being packed into the chunk.")
+    batch_size: int = Field("1G", description="Most bytes downloaded but not yet packed into the chunk (local disk\n"
+                                              "on top of chunk_limit). Downloads go on while the chunk is written.")
     aur: list[str] = Field([], description=(
         "Packages built first each run, against live upstream, in throwaway containers (in order):\n"
         "  name                 an AUR package\n"
