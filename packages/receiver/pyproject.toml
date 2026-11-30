@@ -1,6 +1,6 @@
 [project]
 name = "arch-mirror-receiver"
-version = "0.1.0"
+version = "0.1.1"
 description = "Builds and serves a verified Arch Linux mirror from chunks shipped by arch-mirror-downloader"
 readme = "README.md"
 license = "MIT"

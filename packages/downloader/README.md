@@ -44,6 +44,7 @@ arch-mirror-downloader status          # last snapshot shipped, packages moved, 
 arch-mirror-downloader rank            # which upstreams carry every repo, fastest first
 arch-mirror-downloader reset           # forget what was shipped; next sync sends everything
 arch-mirror-downloader default-config  # commented default config (YAML) on stdout
+arch-mirror-downloader --install-completion   # tab completion for your shell (bash, zsh, fish)
 ```
 
 `-c/--config` (or `ARCH_MIRROR_DOWNLOADER_CONFIG`) picks another config. Exit status: 0 shipped

@@ -1,6 +1,6 @@
 [project]
 name = "arch-mirror-downloader"
-version = "0.1.0"
+version = "0.1.1"
 description = "Ships consistent Arch Linux repo snapshots, plus AUR builds, as size-limited chunks through a one-way path"
 readme = "README.md"
 license = "MIT"
