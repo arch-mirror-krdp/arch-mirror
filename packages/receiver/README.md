@@ -20,14 +20,14 @@ checksum cache keyed by inode, so no file is hashed twice. A chunk that is still
 ```sh
 sudo useradd --system --home-dir /srv/arch-mirror arch-mirror
 sudo UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin uv tool install arch-mirror-receiver
-sudo install -Dm644 config.example.yaml /etc/arch-mirror-receiver/config.yaml   # then edit
+arch-mirror-receiver default-config | sudo install -Dm644 /dev/stdin /etc/arch-mirror-receiver/config.yaml   # then edit
 sudo install -d -o arch-mirror -g arch-mirror /srv/arch-mirror
 sudo install -m644 systemd/arch-mirror-receiver.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now arch-mirror-receiver
 ```
 
-`config.example.yaml` and `systemd/` are in the
-[repository](https://github.com/arch-mirror-krdp/arch-mirror/tree/main/packages/receiver).
+`default-config` prints every setting with its default and what it does. The units in `systemd/`
+are in the [repository](https://github.com/arch-mirror-krdp/arch-mirror/tree/main/packages/receiver).
 
 Serve `root/current/` with any web server. Its `index.html` shows the snapshot, when upstream
 reached that state and when it was published here, each repo's size, what changed, the packages
@@ -45,7 +45,8 @@ Server = http://mirror.example/$repo/os/$arch
 ## Use
 
 ```sh
-arch-mirror-receiver watch     # the service
-arch-mirror-receiver apply     # one pass
-arch-mirror-receiver status    # current snapshot, recent chunks and their state
+arch-mirror-receiver watch           # the service
+arch-mirror-receiver apply           # one pass
+arch-mirror-receiver status          # current snapshot, recent chunks and their state
+arch-mirror-receiver default-config  # commented default config (YAML) on stdout
 ```

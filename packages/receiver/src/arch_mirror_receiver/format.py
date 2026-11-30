@@ -1,4 +1,5 @@
-"""Chunk format and repo database parsing, shared by arch-mirror-downloader and arch-mirror-receiver.
+"""Chunk format, repo database parsing and config dumping, shared by arch-mirror-downloader and
+arch-mirror-receiver.
 
 Both packages carry an identical copy of this file (a test keeps them in sync).
 
@@ -14,6 +15,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+import yaml
 from pydantic import BaseModel
 
 MESSAGE = "message.json"
@@ -72,3 +74,14 @@ def parse_db(db: Path, repo: str) -> list[FileEntry]:
                 out.append(FileEntry(path=f"{repo}/os/x86_64/{d['FILENAME']}", sha256=d.get("SHA256SUM", ""),
                                      size=int(d.get("CSIZE", 0)), repo=repo, name=d["NAME"], version=d["VERSION"]))
     return out
+
+
+def dump_defaults(model: type[BaseModel], header: str) -> str:
+    """A commented YAML config: every field's description, then its default (or example, if required)."""
+    out = [f"# {header}", ""]
+    for name, f in model.model_fields.items():
+        out += [f"# {line}".rstrip() for line in (f.description or "").splitlines()]
+        value = f.examples[0] if f.is_required() and f.examples else f.default
+        value = str(value) if isinstance(value, Path) else value
+        out += [yaml.safe_dump({name: value}, sort_keys=False, width=100).rstrip(), ""]
+    return "\n".join(out)

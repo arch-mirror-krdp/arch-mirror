@@ -4,7 +4,9 @@ import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .format import dump_defaults
 
 DEFAULT_CONFIG = Path("/etc/arch-mirror-downloader/config.yaml")
 _UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
@@ -21,24 +23,41 @@ def parse_size(v: int | str) -> int:
 
 
 class Config(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_default=True)
 
-    root: Path = Path("/var/lib/arch-mirror-downloader")  # state, databases, AUR builds, the open chunk
-    outbox: Path  # finished chunks are moved here (one-way: never read back)
-    upstreams: list[str] = ["https://mirror.rackspace.com/archlinux/"]  # tried in order
-    repos: list[str] = ["core", "extra", "multilib", "core-debug", "extra-debug", "multilib-debug"]
-    chunk_limit: int = parse_size("40G")
-    chunk_magic: str = "AMC1"
-    chunk_prefix: str = "am-"
-    chunk_suffix: str = ".amc"
-    user_agent: str = "pacman/7.0.0 (Linux x86_64) libalpm/15.0.0"
-    parallel_downloads: int = 5
-    batch_size: int = parse_size("1G")  # downloaded before packing: local disk = chunk_limit + this
-    aur: list[str] = []  # name | local:<dir in pkgbuild_dir> | git:<url>[::<subdir or script>]
-    pkgbuild_dir: Path = Path("/etc/arch-mirror-downloader/pkgbuilds")
-    docker: str = "docker"
-    builder_image: str = "docker.io/archlinux/archlinux:base-devel"
-    aur_url: str = "https://aur.archlinux.org"
+    root: Path = Field(Path("/var/lib/arch-mirror-downloader"),
+                       description="State db, databases, AUR builds and the chunk being filled.")
+    outbox: Path = Field(description="Finished chunks are moved here (one-way: never read back).",
+                         examples=[Path("/mnt/oneway")])
+    upstreams: list[str] = Field(
+        ["https://at.arch.mirror.kescher.at/", "https://mirror.accum.se/mirror/archlinux/",
+         "https://ftp.linux.edu.lv/archlinux/", "https://mirror.bahnhof.net/pub/archlinux/",
+         "https://ftp.linux.cz/pub/linux/arch/", "https://mirror.rackspace.com/archlinux/",
+         "https://mirrors.kernel.org/archlinux/"],
+        description="http(s) mirrors, tried in order. Each must carry every repo below (few have the\n"
+                    "-debug repos). Re-rank from your host: arch-mirror-downloader rank")
+    repos: list[str] = Field(["core", "extra", "multilib", "core-debug", "extra-debug", "multilib-debug"],
+                             description="Repos to mirror (x86_64).")
+    chunk_limit: int = Field("40G", description="Largest chunk (K, M, G, T); a single bigger file goes alone.\n"
+                                                "Local disk needed: this + batch_size + ~1 GB + docker storage.")
+    chunk_magic: str = Field("AMC1", description="Exactly 4 bytes at the start of every chunk; the receiver must match.")
+    chunk_prefix: str = Field("am-", description="Chunk file names: <prefix><seq><suffix>.")
+    chunk_suffix: str = Field(".amc", description="Chunk file name ending; the receiver must match.")
+    user_agent: str = Field("pacman/7.0.0 (Linux x86_64) libalpm/15.0.0", description="Downloads identify as this.")
+    parallel_downloads: int = Field(5, description="Files downloaded at once.")
+    batch_size: int = Field("1G", description="Downloaded before being packed into the chunk.")
+    aur: list[str] = Field([], description=(
+        "Packages built first each run, against live upstream, in throwaway containers (in order):\n"
+        "  name                 an AUR package\n"
+        "  local:<dir>          pkgbuild_dir/<dir>/PKGBUILD\n"
+        "  git:<url>            a git repo with a PKGBUILD at the top\n"
+        "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
+        "AUR PKGBUILDs are code from strangers: review what you list."))
+    pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local: entries live.")
+    docker: str = Field("docker", description="Container runtime for AUR builds.")
+    builder_image: str = Field("docker.io/archlinux/archlinux:base-devel",
+                               description="Builder base image (an Arch base-devel image).")
+    aur_url: str = Field("https://aur.archlinux.org", description="Where AUR entries are fetched from.")
 
     @field_validator("chunk_limit", "batch_size", mode="before")
     @classmethod
@@ -72,6 +91,10 @@ class Config(BaseModel):
         if not v:
             raise ValueError("at least one upstream")
         return [u.rstrip("/") for u in v]
+
+
+def default_yaml() -> str:
+    return dump_defaults(Config, f"arch-mirror-downloader config: {DEFAULT_CONFIG}")
 
 
 def load(path: Path) -> Config:

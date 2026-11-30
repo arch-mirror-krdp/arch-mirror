@@ -13,7 +13,7 @@ import typer
 from rich.console import Console
 
 from .chunk import State
-from .config import DEFAULT_CONFIG, load
+from .config import DEFAULT_CONFIG, default_yaml, load
 from .format import parse_db
 from .sync import Downloader, client, human
 
@@ -94,6 +94,12 @@ def rank(urls: Annotated[Optional[list[str]], typer.Argument(help="mirrors to te
         results.append((got / 20 / 1e6, m))
     for rate, m in sorted(results, reverse=True):
         print(f"{rate:6.1f} MB/s {rate * 8:5.0f} Mbps  {m}/")
+
+
+@app.command("default-config")
+def default_config() -> None:
+    """Print a commented default config (YAML) to stdout."""
+    typer.echo(default_yaml())
 
 
 if __name__ == "__main__":

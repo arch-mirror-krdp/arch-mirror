@@ -26,21 +26,22 @@ the builds.
 ```sh
 sudo useradd --system --home-dir /var/lib/arch-mirror-downloader --groups docker arch-mirror
 sudo UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin uv tool install arch-mirror-downloader
-sudo install -Dm644 config.example.yaml /etc/arch-mirror-downloader/config.yaml   # then edit
+arch-mirror-downloader default-config | sudo install -Dm644 /dev/stdin /etc/arch-mirror-downloader/config.yaml   # then edit
 sudo install -m644 systemd/arch-mirror-downloader.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now arch-mirror-downloader.timer
 ```
 
-`config.example.yaml` and `systemd/` are in the
-[repository](https://github.com/arch-mirror-krdp/arch-mirror/tree/main/packages/downloader).
+`default-config` prints every setting with its default and what it does. The units in `systemd/`
+are in the [repository](https://github.com/arch-mirror-krdp/arch-mirror/tree/main/packages/downloader).
 The outbox must be writable by the `arch-mirror` user.
 
 ## Use
 
 ```sh
-arch-mirror-downloader sync      # what the timer runs; progress bars on a terminal
-arch-mirror-downloader status    # last snapshot shipped, packages moved, open chunk
-arch-mirror-downloader rank      # which upstreams carry every repo, fastest first
+arch-mirror-downloader sync            # what the timer runs; progress bars on a terminal
+arch-mirror-downloader status          # last snapshot shipped, packages moved, open chunk
+arch-mirror-downloader rank            # which upstreams carry every repo, fastest first
+arch-mirror-downloader default-config  # commented default config (YAML) on stdout
 ```
 
 `-c/--config` (or `ARCH_MIRROR_DOWNLOADER_CONFIG`) picks another config. Exit status: 0 shipped

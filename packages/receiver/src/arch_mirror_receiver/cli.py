@@ -11,7 +11,7 @@ from typing import Annotated
 
 import typer
 
-from .config import DEFAULT_CONFIG, load
+from .config import DEFAULT_CONFIG, default_yaml, load
 from .receiver import Receiver
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
@@ -74,6 +74,12 @@ def status(config: ConfigOpt = DEFAULT_CONFIG) -> None:
         print(f"  {st:8} {name}  {detail}")
     if r.meta("final"):
         print("a complete snapshot is waiting for missing files (see the log)")
+
+
+@app.command("default-config")
+def default_config() -> None:
+    """Print a commented default config (YAML) to stdout."""
+    typer.echo(default_yaml())
 
 
 if __name__ == "__main__":

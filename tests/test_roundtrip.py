@@ -89,6 +89,19 @@ def test_format_copies_identical():
     assert Path(dfmt.__file__).read_text() == Path(rfmt.__file__).read_text()
 
 
+@pytest.mark.parametrize("cli", ["downloader", "receiver"])
+def test_default_config_loads(cli, tmp_path):
+    import importlib
+    from typer.testing import CliRunner
+    mod = importlib.import_module(f"arch_mirror_{cli}")
+    out = CliRunner().invoke(importlib.import_module(f"{mod.__name__}.cli").app, ["default-config"])
+    assert out.exit_code == 0 and out.stdout.startswith(f"# arch-mirror-{cli} config")
+    (tmp_path / "c.yaml").write_text(out.stdout)
+    cfg = importlib.import_module(f"{mod.__name__}.config")
+    assert cfg.load(tmp_path / "c.yaml") == cfg.Config.model_validate(
+        {"outbox": "/mnt/oneway"} if cli == "downloader" else {"inbox": "/mnt/inbox"})
+
+
 def test_parse_size():
     assert parse_size("100M") == 100 * 2**20 and parse_size("1.5G") == int(1.5 * 2**30) and parse_size(7) == 7
     with pytest.raises(ValueError):
