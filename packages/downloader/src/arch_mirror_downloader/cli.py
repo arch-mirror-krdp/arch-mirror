@@ -19,7 +19,7 @@ from .config import DEFAULT_CONFIG, Config, default_yaml, load
 from .format import parse_db
 from .sync import Downloader, human
 
-app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
+app = typer.Typer(no_args_is_help=True, help=__doc__)
 ConfigOpt = Annotated[Path, typer.Option("--config", "-c", envvar="ARCH_MIRROR_DOWNLOADER_CONFIG",
                                          help="YAML config")]
 

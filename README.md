@@ -37,8 +37,14 @@ the result. It needs docker and takes a few minutes. `ARCH_MIRROR_TEST_UPSTREAM`
 
 ## Releasing
 
-Push a tag: `downloader-v<version>` or `receiver-v<version>` (matching the package's
-`pyproject.toml`). `.github/workflows/publish.yml` runs the fast tests, builds that package and
-publishes it to PyPI with trusted publishing. One-time setup on pypi.org, per package: add a
-pending trusted publisher with owner `arch-mirror-krdp`, repository `arch-mirror`, workflow
-`publish.yml`, environment `pypi`.
+Both packages are released together, with their version taken from a git tag (hatch-vcs):
+
+```sh
+git tag -a v0.1.2 -m v0.1.2 && git push github v0.1.2
+```
+
+`.github/workflows/publish.yml` runs the fast tests, builds both packages, checks they came out as
+the tag's version, and publishes them to PyPI with trusted publishing (each PyPI project trusts
+owner `arch-mirror-krdp`, repository `arch-mirror`, workflow `publish.yml`, environment `pypi`).
+Untagged builds get a dev version like `0.1.2.dev3+g1a2b3c4`; builds without git history (the
+system test's images) get `0.0.0`.

@@ -49,4 +49,5 @@ arch-mirror-receiver watch           # the service
 arch-mirror-receiver apply           # one pass
 arch-mirror-receiver status          # current snapshot, recent chunks and their state
 arch-mirror-receiver default-config  # commented default config (YAML) on stdout
+arch-mirror-receiver --install-completion   # tab completion for your shell (bash, zsh, fish)
 ```

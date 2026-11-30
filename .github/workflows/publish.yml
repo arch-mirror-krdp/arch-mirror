@@ -1,12 +1,11 @@
-# Push a tag to publish one package to PyPI (trusted publishing: no token stored):
-#   git tag downloader-v0.1.0 && git push github downloader-v0.1.0
-#   git tag receiver-v0.1.0   && git push github receiver-v0.1.0
-# The tag's version must match the package's pyproject.toml. The system test is manual and local.
+# Push a version tag to publish both packages to PyPI at that version (trusted publishing: no token):
+#   git tag -a v0.1.1 -m v0.1.1 && git push github v0.1.1
+# The packages take their version from the tag (hatch-vcs). The system test is manual and local.
 name: publish
 
 on:
   push:
-    tags: ["downloader-v*", "receiver-v*"]
+    tags: ["v*"]
 
 jobs:
   publish:
@@ -17,17 +16,18 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the version comes from the tags
       - uses: astral-sh/setup-uv@v6
       - name: Unit tests
         run: uv run pytest -q
       - name: Build
         run: |
-          case "$GITHUB_REF_NAME" in
-            downloader-v*) pkg=arch-mirror-downloader ;;
-            receiver-v*)   pkg=arch-mirror-receiver ;;
-          esac
-          version=$(uv version --package "$pkg" --short)
-          [ "${GITHUB_REF_NAME#*-v}" = "$version" ] || { echo "tag $GITHUB_REF_NAME != $pkg $version" >&2; exit 1; }
-          uv build --package "$pkg" --out-dir dist
+          uv build --all-packages --out-dir dist
+          v=${GITHUB_REF_NAME#v}
+          for p in arch_mirror_downloader arch_mirror_receiver; do
+            ls "dist/$p-$v-py3-none-any.whl" "dist/$p-$v.tar.gz" \
+              || { echo "$p did not build as version $v (is the tag on this commit?)" >&2; ls dist >&2; exit 1; }
+          done
       - name: Publish
         run: uv publish dist/*
