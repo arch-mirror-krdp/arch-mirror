@@ -204,3 +204,27 @@ def test_interrupted_chunk_resumes(env):
         f.write(b"half a file")  # killed mid-append
     c2 = Chunk(dcfg, State(dcfg.root / "state.db"), print)
     assert c2.size == size and not c2.empty()
+
+
+def test_failed_move_reuses_the_number(env, monkeypatch):
+    """A chunk that never reached the outbox leaves no gap, no half copy and no stale message."""
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    import arch_mirror_downloader.chunk as chunk_mod
+    real_move = chunk_mod.shutil.move
+
+    def half_move(src, dst):  # killed mid-copy: a partial .part, the source still there
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        Path(dst).write_bytes(Path(src).read_bytes()[:100])
+        raise KeyboardInterrupt
+    monkeypatch.setattr(chunk_mod.shutil, "move", half_move)
+    with pytest.raises(KeyboardInterrupt):
+        send(dcfg)
+    monkeypatch.setattr(chunk_mod.shutil, "move", real_move)
+    assert send(dcfg) == 0
+    names = sorted(p.name for p in dcfg.outbox.iterdir())
+    assert names == [f"am-{i:06d}.blob" for i in range(1, len(names) + 1)], names  # no gap, no .part
+    assert sorted(p.name for p in (dcfg.root / "messages").iterdir()) == [f"{n}.json" for n in names]
+    assert recv(rcfg).current_id() == "1000"

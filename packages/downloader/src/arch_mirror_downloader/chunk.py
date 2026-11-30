@@ -74,10 +74,14 @@ class Chunk:
         shipping = self.state.get("shipping")
         if shipping:
             part = self.cfg.outbox / f"{shipping}.part"
-            if part.exists():  # killed between the move and the rename
-                os.replace(part, self.cfg.outbox / shipping)
-            if not self.path.exists():  # it left; record that
+            if not self.path.exists():  # the move finished (it removes the source last): it left
+                if part.exists():  # killed between the move and the rename
+                    os.replace(part, self.cfg.outbox / shipping)
                 self._commit(shipping)
+            else:  # it never left: no trace of it, and its number goes to the next chunk
+                part.unlink(missing_ok=True)  # a half-finished copy
+                (self.cfg.root / "messages" / f"{shipping}.json").unlink(missing_ok=True)
+                self.state.set("seq", str(int(self.state.get("seq", "1") or 1) - 1))
             self.state.set("shipping", None)
             self.state.commit()
         if self.path.exists():
