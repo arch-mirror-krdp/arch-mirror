@@ -134,6 +134,7 @@ class Chunk:
         self.state.set("seq", str(seq))
         self.state.set("shipping", name)
         self.state.commit()
+        self.cfg.outbox.mkdir(parents=True, exist_ok=True)
         part = self.cfg.outbox / f"{name}.part"
         shutil.move(self.path, part)  # copies across filesystems; the rename makes it appear whole
         os.replace(part, self.cfg.outbox / name)

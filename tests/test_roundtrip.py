@@ -66,10 +66,9 @@ def env(tmp_path: Path):
     mirror.root.mkdir()
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    (tmp_path / "out").mkdir()
-    d = DConfig(root=tmp_path / "send", outbox=tmp_path / "out", upstreams=[f"http://127.0.0.1:{srv.server_port}"],
+    d = DConfig(root=tmp_path / "send" / "deeper", outbox=tmp_path / "out" / "not" / "yet", upstreams=[f"http://127.0.0.1:{srv.server_port}"],
                 repos=["core", "extra"], chunk_limit="200K", chunk_magic="TST1", chunk_suffix=".blob")
-    r = RConfig(inbox=tmp_path / "out", root=tmp_path / "recv", chunk_magic="TST1", chunk_suffix=".blob",
+    r = RConfig(inbox=d.outbox, root=tmp_path / "recv" / "deeper", chunk_magic="TST1", chunk_suffix=".blob",
                 settle_seconds=0, title="Test mirror")
     yield mirror, d, r
     srv.shutdown()
@@ -193,7 +192,7 @@ def test_out_of_order_and_waiting(env):
 
 def test_interrupted_chunk_resumes(env):
     mirror, dcfg, rcfg = env
-    dcfg.root.mkdir()
+    dcfg.root.mkdir(parents=True)
     st = State(dcfg.root / "state.db")
     c = Chunk(dcfg.model_copy(update={"chunk_limit": 10**9}), st, print)
     src = dcfg.root / "x"
