@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import queue
 import shutil
 import threading
@@ -14,7 +15,7 @@ import httpx
 from rich.console import Console
 from rich.progress import DownloadColumn, Progress, TransferSpeedColumn
 
-from .aur import aur_state, build_aur
+from .aur import build_aur, dependencies, built, entry_name, plan, repo_index, sources
 from .chunk import Chunk, State
 from .config import Config
 from .format import FileEntry, Final, parse_db
@@ -107,7 +108,8 @@ class Downloader:
     def sync(self) -> int:
         """0 = shipped or nothing new, 2 = shipped with AUR failures, 1 = no upstream could do it."""
         have = self.state.get("last_stamp")
-        new_state = aur_state(self.cfg)
+        self.src = sources(self.cfg, self.http, self.log)
+        new_state = "\n".join(f"{e} {self.src[e]}" for e in self.cfg.aur)
         for m in self.cfg.upstreams:
             s = self.stamp(m)
             if s is None:
@@ -131,16 +133,35 @@ class Downloader:
         chunk = Chunk(cfg, self.state, self.log)
         aur_rc = 0
         aur_dir = root / "aur/os/x86_64"
+        dbs, dl = root / "dbs", root / "dl"
         if cfg.aur:  # first, against upstream now: the databases fetched after are never older
-            new = root / "aur.new/os/x86_64"
-            if not build_aur(cfg, new, aur_dir, str(s), f"{m}/$repo/os/$arch", self.log, self.verbose):
-                aur_rc = 2
-            shutil.rmtree(root / "aur", ignore_errors=True)
-            (root / "aur.new").rename(root / "aur")
+            self.fetch_dbs(m, dbs)  # what the dependencies are at now
+            idx = repo_index(dbs, cfg.repos)
+            if self.state.get("aur_builds") is None and aur_dir.is_dir():
+                # builds from before rebuild tracking existed: take them as current, don't rebuild all
+                self.log("aur: recording the existing builds as up to date")
+                self.state.set("aur_builds", json.dumps({
+                    e: {"source": self.src[e], "failed": False,
+                        "deps": dependencies(built(aur_dir, entry_name(e)[0]), idx)}
+                    for e in cfg.aur if built(aur_dir, entry_name(e)[0])}))
+            records: dict[str, dict] = json.loads(self.state.get("aur_builds", "{}") or "{}")
+            todo = plan(cfg, self.src, records, aur_dir, idx, self.log)
+            if todo or set(records) != set(cfg.aur) or not aur_dir.is_dir():
+                new = root / "aur.new/os/x86_64"
+                failed = build_aur(cfg, new, aur_dir, str(s), f"{m}/$repo/os/$arch", self.log, self.verbose, todo)
+                aur_rc = 2 if failed else 0
+                shutil.rmtree(root / "aur", ignore_errors=True)
+                (root / "aur.new").rename(root / "aur")
+                # what each build was made from, to decide next time
+                records = {e: records[e] for e in cfg.aur if e in records and e not in todo}
+                for e in todo:
+                    records[e] = {"source": self.src[e], "failed": e in failed,
+                                  "deps": dependencies(built(aur_dir, entry_name(e)[0]), idx)}
+                self.state.set("aur_builds", json.dumps(records))
+                self.state.commit()
         else:
             shutil.rmtree(root / "aur", ignore_errors=True)
 
-        dbs, dl = root / "dbs", root / "dl"
         for attempt in range(1, 7):
             s = self.fetch_dbs(m, dbs)
             wanted = [e for r in cfg.repos for e in parse_db(dbs / r / "os/x86_64" / f"{r}.db", r)]

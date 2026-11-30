@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -54,6 +55,10 @@ class Config(BaseModel):
         "  git:<url>            a git repo with a PKGBUILD at the top\n"
         "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
         "AUR PKGBUILDs are code from strangers: review what you list."))
+    aur_rebuild: Literal["changed", "always"] = Field("changed", description=(
+        "changed: rebuild an entry only when its source changed (new AUR version, edited local dir,\n"
+        "new git commit), one of its dependencies got a new version, or its last build failed.\n"
+        "always: rebuild every entry on every run."))
     pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local: entries live.")
     docker: str = Field("docker", description="Container runtime for AUR builds.")
     builder_image: str = Field("docker.io/archlinux/archlinux:base-devel",

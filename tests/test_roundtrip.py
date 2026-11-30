@@ -228,3 +228,41 @@ def test_failed_move_reuses_the_number(env, monkeypatch):
     assert names == [f"am-{i:06d}.blob" for i in range(1, len(names) + 1)], names  # no gap, no .part
     assert sorted(p.name for p in (dcfg.root / "messages").iterdir()) == [f"{n}.json" for n in names]
     assert recv(rcfg).current_id() == "1000"
+
+
+def _fake_build(aur: Path, name: str, version: str, depends: list[str]) -> None:
+    """A package file with a real .PKGINFO, and the .<name>.files list a build leaves."""
+    aur.mkdir(parents=True, exist_ok=True)
+    info = f"pkgname = {name}\npkgver = {version}\n" + "".join(f"depend = {d}\n" for d in depends)
+    f = f"{name}-{version}-x86_64.pkg.tar.zst"
+    with tarfile.open(aur / f, "w:zst") as t:
+        ti = tarfile.TarInfo(".PKGINFO")
+        ti.size = len(info)
+        t.addfile(ti, io.BytesIO(info.encode()))
+    (aur / f".{name}.files").write_text(f + "\n")
+
+
+def test_aur_rebuild_plan(tmp_path):
+    from arch_mirror_downloader.aur import dependencies, built, plan
+    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"], aur=["tool", "plugin", "local:mine"])
+    aur = tmp_path / "aur"
+    _fake_build(aur, "tool", "1-1", ["glibc>=2.40", "libfoo.so=1-64"])
+    _fake_build(aur, "plugin", "1-1", ["tool"])
+    _fake_build(aur, "mine", "1-1", ["bash"])
+    idx = {"glibc": "glibc 2.42-1", "libfoo.so": "libfoo 1.0-1", "bash": "bash 5.3-1"}
+    src = {"tool": "1-1", "plugin": "1-1", "local:mine": "abc"}
+    rec = {e: {"source": src[e], "failed": False, "deps": dependencies(built(aur, e.split(":")[-1]), idx)}
+           for e in cfg.aur}
+    assert rec["tool"]["deps"] == {"glibc": "glibc 2.42-1", "libfoo.so": "libfoo 1.0-1"}
+    log: list[str] = []
+    assert plan(cfg, src, rec, aur, idx, log.append) == set()  # nothing changed: a restart builds nothing
+    # a library update rebuilds what uses it, and what depends on that
+    assert plan(cfg, src, rec, aur, {**idx, "libfoo.so": "libfoo 2.0-1"}, log.append) == {"tool", "plugin"}
+    assert any("libfoo.so: libfoo 1.0-1 -> libfoo 2.0-1" in line for line in log)
+    # an edited local dir; a failed last build; a new AUR version
+    assert plan(cfg, {**src, "local:mine": "def"}, rec, aur, idx, log.append) == {"local:mine"}
+    assert plan(cfg, src, {**rec, "plugin": {**rec["plugin"], "failed": True}}, aur, idx, log.append) == {"plugin"}
+    assert plan(cfg, {**src, "tool": "1-2"}, rec, aur, idx, log.append) == {"tool", "plugin"}
+    # an unreachable AUR doesn't rebuild everything
+    assert plan(cfg, {**src, "tool": "unknown"}, rec, aur, idx, log.append) == set()
+    assert plan(cfg.model_copy(update={"aur_rebuild": "always"}), src, rec, aur, idx, log.append) == set(cfg.aur)

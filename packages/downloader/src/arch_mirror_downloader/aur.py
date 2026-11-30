@@ -7,9 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 from typing import Callable
+
+import httpx
 
 from .config import Config
 
@@ -76,29 +79,120 @@ def entry_name(entry: str) -> tuple[str, str, str]:
     return name, git, sub
 
 
-def aur_state(cfg: Config) -> str:
-    """The list, plus what makes an entry rebuild: a local dir's contents, a git repo's HEAD."""
-    out = []
+def sources(cfg: Config, http: httpx.Client, log: Callable[[str], None]) -> dict[str, str]:
+    """What each entry's build is made from: its AUR version, its local dir's contents, its git HEAD."""
+    out: dict[str, str] = {}
+    names = [e for e in cfg.aur if not e.startswith(("local:", "git:"))]
+    published: dict[str, str] = {}
+    if names:
+        try:
+            r = http.get(f"{cfg.aur_url}/rpc/v5/info", params=[("arg[]", n) for n in names], timeout=60)
+            published = {x["Name"]: x["Version"] for x in r.raise_for_status().json()["results"]}
+        except (httpx.HTTPError, ValueError, KeyError) as err:
+            log(f"aur: cannot ask the AUR for versions ({err}); treating them as unchanged")
+            return {e: "unknown" for e in cfg.aur}
     for e in cfg.aur:
-        extra = ""
         if e.startswith("local:"):
             d = cfg.pkgbuild_dir / e[6:]
             h = hashlib.sha256()
-            for f in sorted(p for p in d.rglob("*") if p.is_file()) if d.is_dir() else []:
+            for f in sorted(p for p in d.rglob("*") if p.is_file() and ".git" not in p.relative_to(d).parts) \
+                    if d.is_dir() else []:
                 h.update(str(f.relative_to(d)).encode() + b"\0" + f.read_bytes())
-            extra = h.hexdigest()[:16]
+            out[e] = h.hexdigest()[:16]
         elif e.startswith("git:"):
             url = e[4:].partition("::")[0]
             r = subprocess.run(["git", "ls-remote", url, "HEAD"], capture_output=True, text=True, timeout=60)
-            extra = r.stdout[:16]
-        out.append(f"{e} {extra}".strip())
-    return "\n".join(out)
+            out[e] = r.stdout[:16] or "unreachable"
+        else:
+            out[e] = published.get(e, "not on the AUR")
+    return out
+
+
+def repo_index(dbs: Path, repos: list[str]) -> dict[str, str]:
+    """Package name, and every name it provides -> "<package> <version>" of what provides it."""
+    idx: dict[str, str] = {}
+    for r in repos:
+        db = dbs / r / "os/x86_64" / f"{r}.db"
+        if not db.is_file():
+            continue
+        with tarfile.open(db, "r:*") as t:
+            for m in t:
+                if not (m.isfile() and m.name.endswith("/desc")):
+                    continue
+                f = t.extractfile(m)
+                assert f is not None
+                blocks = dict(b.split("\n", 1) for b in f.read().decode().strip().split("\n\n") if "\n" in b)
+                name, version = blocks["%NAME%"], blocks["%VERSION%"]
+                idx[name] = f"{name} {version}"
+                for p in blocks.get("%PROVIDES%", "").splitlines():
+                    idx.setdefault(re.split(r"[<>=]", p)[0], f"{name} {version}")
+    return idx
+
+
+def built(aur_dir: Path, name: str) -> list[Path]:
+    """The package files a previous build of this entry produced (empty if none)."""
+    files = aur_dir / f".{name}.files"
+    return [aur_dir / f for f in files.read_text().split()] if files.is_file() else []
+
+
+def dependencies(pkgs: list[Path], idx: dict[str, str]) -> dict[str, str]:
+    """Each runtime dependency of these packages -> what provides it in idx now."""
+    deps: dict[str, str] = {}
+    for p in pkgs:
+        try:
+            with tarfile.open(p, "r:*") as t:
+                f = t.extractfile(".PKGINFO")
+                info = f.read().decode() if f else ""
+        except (tarfile.TarError, KeyError, OSError):
+            continue
+        for line in info.splitlines():
+            if line.startswith("depend = "):
+                d = re.split(r"[<>=]", line[9:].strip())[0]
+                deps[d] = idx.get(d, "missing")
+    return deps
+
+
+def plan(cfg: Config, src: dict[str, str], records: dict[str, dict], aur_dir: Path, idx: dict[str, str],
+         log: Callable[[str], None]) -> set[str]:
+    """Entries to rebuild: source changed, a dependency changed, the last build failed or is gone."""
+    todo: set[str] = set()
+    for e in cfg.aur:
+        name = entry_name(e)[0]
+        rec = records.get(e)
+        if cfg.aur_rebuild == "always":
+            why = "aur_rebuild: always"
+        elif not rec or not built(aur_dir, name):
+            why = "no previous build"
+        elif rec.get("failed"):
+            why = "last build failed"
+        elif rec["source"] != src[e] and src[e] != "unknown":
+            why = f"source {rec['source']} -> {src[e]}"
+        else:
+            now = dependencies(built(aur_dir, name), idx)
+            changed = [f"{d}: {rec['deps'].get(d, 'new')} -> {v}" for d, v in now.items() if rec["deps"].get(d) != v]
+            why = "dependency " + "; ".join(changed[:3]) if changed else ""
+        if why:
+            log(f"aur: {e}: rebuild ({why})")
+            todo.add(e)
+    # an entry that depends on a listed package being rebuilt is rebuilt too (in list order)
+    for e in cfg.aur:
+        if e in todo:
+            continue
+        deps = set(dependencies(built(aur_dir, entry_name(e)[0]), {}))
+        for o in todo.copy():
+            names = {p.name.rsplit("-", 3)[0] for p in built(aur_dir, entry_name(o)[0])}
+            if deps & names:
+                log(f"aur: {e}: rebuild (depends on {o}, which is rebuilt)")
+                todo.add(e)
+    if not todo:
+        log("aur: nothing to rebuild")
+    return todo
 
 
 def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Callable[[str], None],
-              verbose: bool) -> bool:
-    """Build every entry of cfg.aur into out (a pacman repo); a failed one keeps its build from prev.
-    False if any failed."""
+              verbose: bool, todo: set[str]) -> list[str]:
+    """Build the entries in todo into out (a pacman repo); every other entry of cfg.aur, and a failed
+    build, keeps its build from prev. Returns the entries that failed."""
     d = cfg.docker
     img = f"arch-mirror-builder:{tag}"
     owner = f"{os.getuid()}:{os.getgid()}"
@@ -109,7 +203,10 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
     run = [d, "run", "--rm", "--security-opt", "label=disable", "-v", f"{out}:/aur"]
     quiet = {"stdout": subprocess.DEVNULL}
 
+    ready = False
     try:
+        if not todo:
+            raise LookupError  # nothing to build: no builder needed
         subprocess.run([d, "pull", "-q", cfg.builder_image], check=True, **quiet)
         subprocess.run([d, "rm", "-f", "arch-mirror-prep"], capture_output=True)
         # one base image per run: the builder's packages are what SERVER has now
@@ -118,6 +215,8 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
                         cfg.builder_image, "bash", "-euc", PREP], check=True)
         subprocess.run([d, "commit", "arch-mirror-prep", img], check=True, **quiet)
         ready = True
+    except LookupError:
+        pass
     except (subprocess.CalledProcessError, OSError) as e:
         log(f"aur: cannot set up the builder ({e.__class__.__name__}; its output is above); "
             f"every package keeps its previous build")
@@ -127,6 +226,10 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
     failed = []
     for e in cfg.aur:
         name, git, sub = entry_name(e)
+        if e not in todo and built(prev, name):
+            for p in [*built(prev, name), prev / f".{name}.files"]:
+                os.link(p, out / p.name)
+            continue
         if not ready:
             ok = False
         elif not name:
@@ -168,4 +271,4 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
         subprocess.run([d, "rmi", *old], capture_output=True)
     if failed:
         log(f"aur: failed: {' '.join(failed)}")
-    return not failed
+    return failed
