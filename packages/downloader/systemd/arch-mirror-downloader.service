@@ -1,0 +1,20 @@
+[Unit]
+Description=Ship what's new in the Arch Linux repos as chunks (arch-mirror-downloader)
+Documentation=https://github.com/arch-mirror-krdp/arch-mirror
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=arch-mirror
+Group=arch-mirror
+SupplementaryGroups=docker
+ExecStart=/usr/local/bin/arch-mirror-downloader sync
+StateDirectory=arch-mirror-downloader
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+# the first run moves the whole mirror
+TimeoutStartSec=infinity

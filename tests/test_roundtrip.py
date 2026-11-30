@@ -1,0 +1,194 @@
+"""Fast tests: downloader sync against a fake mirror on localhost -> chunks -> receiver -> served repo."""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import io
+import os
+import random
+import tarfile
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from arch_mirror_downloader import format as dfmt
+from arch_mirror_downloader.chunk import Chunk, State
+from arch_mirror_downloader.config import Config as DConfig, parse_size
+from arch_mirror_downloader.sync import Downloader
+from arch_mirror_receiver import format as rfmt
+from arch_mirror_receiver.config import Config as RConfig
+from arch_mirror_receiver.receiver import Receiver
+
+
+class Mirror:
+    def __init__(self, root: Path):
+        self.root = root
+        self.pkgs: dict[str, dict[str, tuple[str, int]]] = {"core": {}, "extra": {}}  # repo -> name -> (version, kb)
+
+    def pkg(self, repo: str, name: str, version: str, kb: int = 60) -> None:
+        d = self.root / repo / "os/x86_64"
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob(f"{name}-*"):
+            old.unlink()
+        f = d / f"{name}-{version}-x86_64.pkg.tar.zst"
+        f.write_bytes(random.randbytes(kb * 1024))
+        (d / f"{f.name}.sig").write_bytes(b"sig")
+        self.pkgs.setdefault(repo, {})[name] = (version, kb)
+
+    def publish(self, stamp: int) -> None:
+        for repo, pkgs in self.pkgs.items():
+            (self.root / repo / "os/x86_64").mkdir(parents=True, exist_ok=True)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as t:
+                for name, (version, _) in pkgs.items():
+                    f = self.root / repo / "os/x86_64" / f"{name}-{version}-x86_64.pkg.tar.zst"
+                    desc = (f"%FILENAME%\n{f.name}\n\n%NAME%\n{name}\n\n%VERSION%\n{version}\n\n"
+                            f"%CSIZE%\n{f.stat().st_size}\n\n%SHA256SUM%\n{hashlib.sha256(f.read_bytes()).hexdigest()}\n")
+                    ti = tarfile.TarInfo(f"{name}-{version}/desc")
+                    ti.size = len(desc)
+                    t.addfile(ti, io.BytesIO(desc.encode()))
+            for ext in ("db", "files"):
+                (self.root / repo / "os/x86_64" / f"{repo}.{ext}").write_bytes(buf.getvalue())
+        (self.root / "lastupdate").write_text(f"{stamp}\n")
+
+
+@pytest.fixture
+def env(tmp_path: Path):
+    mirror = Mirror(tmp_path / "mirror")
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *a: object) -> None:
+            pass
+    handler = functools.partial(Quiet, directory=str(mirror.root))
+    mirror.root.mkdir()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    (tmp_path / "out").mkdir()
+    d = DConfig(root=tmp_path / "send", outbox=tmp_path / "out", upstreams=[f"http://127.0.0.1:{srv.server_port}"],
+                repos=["core", "extra"], chunk_limit="200K", chunk_magic="TST1", chunk_suffix=".blob")
+    r = RConfig(inbox=tmp_path / "out", root=tmp_path / "recv", chunk_magic="TST1", chunk_suffix=".blob",
+                settle_seconds=0, title="Test mirror")
+    yield mirror, d, r
+    srv.shutdown()
+
+
+def send(cfg: DConfig) -> int:
+    return Downloader(cfg, Console(stderr=True), verbose=False).sync()
+
+
+def recv(cfg: RConfig) -> Receiver:
+    r = Receiver(cfg, print)
+    r.scan()
+    return r
+
+
+def test_format_copies_identical():
+    assert Path(dfmt.__file__).read_text() == Path(rfmt.__file__).read_text()
+
+
+def test_parse_size():
+    assert parse_size("100M") == 100 * 2**20 and parse_size("1.5G") == int(1.5 * 2**30) and parse_size(7) == 7
+    with pytest.raises(ValueError):
+        parse_size("lots")
+
+
+def test_ship_apply_update(env):
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+        mirror.pkg("extra", f"e{i}", "2.0-1")
+    mirror.publish(1000)
+
+    assert send(dcfg) == 0
+    chunks = sorted(dcfg.outbox.iterdir())
+    assert len(chunks) >= 3 and all(c.suffix == ".blob" for c in chunks)
+    assert all(c.read_bytes()[:4] == b"TST1" for c in chunks)
+    assert all(c.stat().st_size < 200 * 1024 + 70 * 1024 for c in chunks)  # limit + at most one package
+    assert send(dcfg) == 0 and len(list(dcfg.outbox.iterdir())) == len(chunks)  # nothing new
+
+    r = recv(rcfg)
+    assert r.current_id() == "1000"
+    cur = rcfg.root / "current"
+    assert (cur / "core/os/x86_64/c1-1.0-1-x86_64.pkg.tar.zst.sig").is_file()
+    assert "Test mirror" in (cur / "index.html").read_text() and (cur / "style.css").is_file()
+
+    # one new version: only it travels
+    mirror.pkg("core", "c2", "1.1-1")
+    mirror.publish(1001)
+    before = set(dcfg.outbox.iterdir())
+    assert send(dcfg) == 0
+    new = sorted(set(dcfg.outbox.iterdir()) - before)
+    with open(new[-1], "rb") as f:
+        f.read(4)
+        names = tarfile.open(fileobj=f, mode="r|").getnames()
+    assert [n for n in names if n.endswith(".pkg.tar.zst")] == ["core/os/x86_64/c2-1.1-1-x86_64.pkg.tar.zst"]
+    r = recv(rcfg)
+    assert r.current_id() == "1001"
+    assert (cur / "core/os/x86_64/c2-1.1-1-x86_64.pkg.tar.zst").is_file()
+    assert not (cur / "core/os/x86_64/c2-1.0-1-x86_64.pkg.tar.zst").exists()
+    assert "1.1-1" in (cur / "index.html").read_text()  # in the changes table
+
+
+def test_bad_chunks_rejected(env, tmp_path):
+    mirror, dcfg, rcfg = env
+    mirror.pkg("core", "c0", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    good = sorted(dcfg.outbox.iterdir())[0]
+    data = bytearray(good.read_bytes())
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    data[len(data) // 3] ^= 0xFF
+    (inbox / "a.blob").write_bytes(data)
+    (inbox / "b.blob").write_bytes(b"NOPE" + bytes(data[4:]))
+    (inbox / "c.blob").write_bytes(good.read_bytes()[: len(data) // 2])  # truncated
+    r = recv(rcfg.model_copy(update={"inbox": inbox}))
+    rows = dict(r.db.execute("SELECT name, status FROM chunks"))
+    assert rows == {"a.blob": "bad", "b.blob": "bad", "c.blob": "bad"}
+    assert r.current_id() == "none"
+
+
+def test_out_of_order_and_waiting(env):
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    first = sorted(dcfg.outbox.iterdir())
+    mirror.pkg("core", "c3", "1.1-1")
+    mirror.publish(1001)
+    assert send(dcfg) == 0
+    second = sorted(set(dcfg.outbox.iterdir()) - set(first))
+    hold = dcfg.outbox.parent / "hold"
+    hold.mkdir()
+    for f in first[:2]:
+        f.rename(hold / f.name)
+    r = recv(rcfg)  # the second snapshot's chunk waits for its base; the first lacks two chunks
+    assert r.current_id() == "none"
+    status = dict(r.db.execute("SELECT name, status FROM chunks"))
+    assert status[second[0].name] == "waiting"
+    for f in hold.iterdir():
+        f.rename(dcfg.outbox / f.name)
+    r.scan()
+    assert r.current_id() == "1000"
+    r.scan()  # now its base is here
+    assert r.current_id() == "1001"
+
+
+def test_interrupted_chunk_resumes(env):
+    mirror, dcfg, rcfg = env
+    dcfg.root.mkdir()
+    st = State(dcfg.root / "state.db")
+    c = Chunk(dcfg.model_copy(update={"chunk_limit": 10**9}), st, print)
+    src = dcfg.root / "x"
+    (src / "core").mkdir(parents=True)
+    (src / "core/a").write_bytes(b"a" * 1000)
+    c.add(src, [dfmt.FileEntry(path="core/a", sha256="0" * 64, size=1000)])
+    size = c.size
+    with open(c.path, "ab") as f:
+        f.write(b"half a file")  # killed mid-append
+    c2 = Chunk(dcfg, State(dcfg.root / "state.db"), print)
+    assert c2.size == size and not c2.empty()

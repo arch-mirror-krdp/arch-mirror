@@ -1,0 +1,24 @@
+# uv workspace: the two published packages, plus the tests that use both.
+[project]
+name = "arch-mirror-workspace"
+version = "0"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8", "arch-mirror-downloader", "arch-mirror-receiver"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+arch-mirror-downloader = { workspace = true }
+arch-mirror-receiver = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not system'"
+markers = ["system: manual end-to-end test: docker, real downloads of core (pytest -m system)"]

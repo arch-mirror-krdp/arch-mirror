@@ -1,0 +1,40 @@
+# /etc/arch-mirror-downloader/config.yaml
+root: /var/lib/arch-mirror-downloader   # state db, databases, AUR builds, the chunk being filled
+outbox: /mnt/oneway                     # finished chunks are moved here, never read back
+
+# http(s) mirrors, tried in order. Each must carry every repo below (few have the -debug repos).
+# Re-rank from your host: arch-mirror-downloader rank
+upstreams:
+  - https://at.arch.mirror.kescher.at/
+  - https://mirror.accum.se/mirror/archlinux/
+  - https://ftp.linux.edu.lv/archlinux/
+  - https://mirror.bahnhof.net/pub/archlinux/
+  - https://ftp.linux.cz/pub/linux/arch/
+  - https://mirror.rackspace.com/archlinux/
+  - https://mirrors.kernel.org/archlinux/
+
+repos: [core, extra, multilib, core-debug, extra-debug, multilib-debug]
+
+chunk_limit: 40G      # local disk for the chunk being filled (plus batch_size of downloads)
+chunk_magic: AMC1     # exactly 4 bytes at the start of every chunk; the receiver must match
+chunk_prefix: am-
+chunk_suffix: .amc    # file name ending; the receiver must match
+batch_size: 1G
+parallel_downloads: 5
+user_agent: "pacman/7.0.0 (Linux x86_64) libalpm/15.0.0"
+
+# Built first each run, against live upstream, in throwaway containers; one per line, in build order.
+#   name                 an AUR package
+#   local:<dir>          pkgbuild_dir/<dir>/PKGBUILD
+#   git:<url>            a git repo with a PKGBUILD at the top
+#   git:<url>::<path>    ... in directory <path>, or written by script <path> (given the output dir)
+# AUR PKGBUILDs are code from strangers: review what you list.
+aur:
+  - visual-studio-code-bin
+  - openssl-1.1
+  - python2
+  - sysbox-ce-bin
+  - git:https://github.com/arch-mirror-krdp/krdp-multimon::packaging/arch/mirror-pkgbuild.sh
+pkgbuild_dir: /etc/arch-mirror-downloader/pkgbuilds
+docker: docker
+builder_image: docker.io/archlinux/archlinux:base-devel

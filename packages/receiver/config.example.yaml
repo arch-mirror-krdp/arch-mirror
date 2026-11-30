@@ -1,0 +1,10 @@
+# /etc/arch-mirror-receiver/config.yaml
+inbox: /mnt/inbox          # where chunks arrive; only read (a read-only network share is fine)
+root: /srv/arch-mirror     # snapshots/ and current; serve root/current over http
+chunk_magic: AMC1          # must match the downloader
+chunk_suffix: .amc         # must match the downloader
+keep: 3                    # snapshots kept
+poll_interval: 30          # seconds between inbox scans
+settle_seconds: 10         # a chunk modified more recently may still be arriving
+title: Arch Linux mirror
+url: http://mirror.example # how clients reach root/current (for the page's pacman.conf snippet)

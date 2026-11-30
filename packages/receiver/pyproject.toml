@@ -1,0 +1,21 @@
+[project]
+name = "arch-mirror-receiver"
+version = "0.1.0"
+description = "Builds and serves a verified Arch Linux mirror from chunks shipped by arch-mirror-downloader"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "arch-mirror-krdp" }]
+requires-python = ">=3.11"
+dependencies = ["typer>=0.12", "pydantic>=2", "pyyaml>=6"]
+classifiers = ["Operating System :: POSIX :: Linux", "Topic :: System :: Archiving :: Mirroring"]
+
+[project.scripts]
+arch-mirror-receiver = "arch_mirror_receiver.cli:app"
+
+[project.urls]
+Repository = "https://github.com/arch-mirror-krdp/arch-mirror"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
