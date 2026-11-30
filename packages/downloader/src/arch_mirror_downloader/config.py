@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .format import dump_defaults
 
@@ -85,6 +85,12 @@ class Config(BaseModel):
             raise ValueError("chunk_suffix must be non-empty and not .part (used while moving)")
         return v
 
+    @model_validator(mode="after")
+    def _git_needs_extra(self) -> "Config":
+        if any(e.startswith("git:") for e in self.aur) and "extra" not in self.repos:
+            raise ValueError("git: entries in aur need extra in repos (the builder installs git from extra)")
+        return self
+
     @field_validator("upstreams")
     @classmethod
     def _upstreams(cls, v: list[str]) -> list[str]:
@@ -98,4 +104,14 @@ def default_yaml() -> str:
 
 
 def load(path: Path) -> Config:
-    return Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    """The config at path; a missing or invalid one ends the program with a short message."""
+    try:
+        return Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    except FileNotFoundError:
+        raise SystemExit(f"arch-mirror-downloader: no config at {path}; "
+                         f"start from: arch-mirror-downloader default-config > {path}")
+    except yaml.YAMLError as e:
+        raise SystemExit(f"arch-mirror-downloader: {path} is not valid YAML: {e}")
+    except ValidationError as e:
+        problems = "\n".join(f"  {'.'.join(map(str, x['loc'])) or 'config'}: {x['msg']}" for x in e.errors())
+        raise SystemExit(f"arch-mirror-downloader: {path}:\n{problems}")

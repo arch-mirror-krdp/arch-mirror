@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .format import dump_defaults
 
@@ -44,4 +44,14 @@ def default_yaml() -> str:
 
 
 def load(path: Path) -> Config:
-    return Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    """The config at path; a missing or invalid one ends the program with a short message."""
+    try:
+        return Config.model_validate(yaml.safe_load(path.read_text()) or {})
+    except FileNotFoundError:
+        raise SystemExit(f"arch-mirror-receiver: no config at {path}; "
+                         f"start from: arch-mirror-receiver default-config > {path}")
+    except yaml.YAMLError as e:
+        raise SystemExit(f"arch-mirror-receiver: {path} is not valid YAML: {e}")
+    except ValidationError as e:
+        problems = "\n".join(f"  {'.'.join(map(str, x['loc'])) or 'config'}: {x['msg']}" for x in e.errors())
+        raise SystemExit(f"arch-mirror-receiver: {path}:\n{problems}")

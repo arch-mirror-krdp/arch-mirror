@@ -109,46 +109,53 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
     run = [d, "run", "--rm", "--security-opt", "label=disable", "-v", f"{out}:/aur"]
     quiet = {"stdout": subprocess.DEVNULL}
 
-    subprocess.run([d, "pull", "-q", cfg.builder_image], check=True, **quiet)
+    try:
+        subprocess.run([d, "pull", "-q", cfg.builder_image], check=True, **quiet)
+        subprocess.run([d, "rm", "-f", "arch-mirror-prep"], capture_output=True)
+        # one base image per run: the builder's packages are what SERVER has now
+        subprocess.run([d, "run", "--name", "arch-mirror-prep", "--security-opt", "label=disable",
+                        "-e", f"REPOS={repos}", "-e", f"SERVER={server}", "-e", f"NEED_GIT={need_git}",
+                        cfg.builder_image, "bash", "-euc", PREP], check=True)
+        subprocess.run([d, "commit", "arch-mirror-prep", img], check=True, **quiet)
+        ready = True
+    except (subprocess.CalledProcessError, OSError) as e:
+        log(f"aur: cannot set up the builder ({e.__class__.__name__}; its output is above); "
+            f"every package keeps its previous build")
+        ready = False
     subprocess.run([d, "rm", "-f", "arch-mirror-prep"], capture_output=True)
-    # one base image per run: the builder's packages are what SERVER has now
-    subprocess.run([d, "run", "--name", "arch-mirror-prep", "--security-opt", "label=disable",
-                    "-e", f"REPOS={repos}", "-e", f"SERVER={server}", "-e", f"NEED_GIT={need_git}",
-                    cfg.builder_image, "bash", "-euc", PREP], check=True)
-    subprocess.run([d, "commit", "arch-mirror-prep", img], check=True, **quiet)
-    subprocess.run([d, "rm", "arch-mirror-prep"], check=True, **quiet)
 
     failed = []
     for e in cfg.aur:
         name, git, sub = entry_name(e)
-        src: list[str] = []
-        if not name:
+        if not ready:
+            ok = False
+        elif not name:
             log(f"aur: bad entry {e!r}")
-            failed.append(e)
+            ok = False
+        elif e.startswith("local:") and not (cfg.pkgbuild_dir / name / "PKGBUILD").is_file():
+            log(f"aur: {e}: no {cfg.pkgbuild_dir / name}/PKGBUILD")
+            ok = False
+        else:
+            log(f"aur: building {e}")
+            src = ["-v", f"{cfg.pkgbuild_dir / name}:/local:ro"] if e.startswith("local:") else []
+            # AUR PKGBUILDs are untrusted code: built as an unprivileged user in a throwaway container
+            env = {"P": name, "GIT": git, "SUB": sub, "REL": str(int(time.time())), "AUR_URL": cfg.aur_url,
+                   "OWNER": owner, "V": "1" if verbose else ""}
+            ok = subprocess.run([*run, *src, *[a for k, v in env.items() for a in ("-e", f"{k}={v}")],
+                                 img, "bash", "-euc", BUILD]).returncode == 0
+        if ok:
             continue
-        if e.startswith("local:"):
-            if not (cfg.pkgbuild_dir / name / "PKGBUILD").is_file():
-                log(f"aur: {e}: no {cfg.pkgbuild_dir / name}/PKGBUILD")
-                failed.append(e)
-                continue
-            src = ["-v", f"{cfg.pkgbuild_dir / name}:/local:ro"]
-        log(f"aur: building {e}")
-        # AUR PKGBUILDs are untrusted code: built as an unprivileged user in a throwaway container
-        env = {"P": name, "GIT": git, "SUB": sub, "REL": str(int(time.time())), "AUR_URL": cfg.aur_url,
-               "OWNER": owner, "V": "1" if verbose else ""}
-        r = subprocess.run([*run, *src, *[a for k, v in env.items() for a in ("-e", f"{k}={v}")],
-                            img, "bash", "-euc", BUILD])
-        if r.returncode != 0:
-            failed.append(e)
-            files = prev / f".{name}.files"
-            if files.is_file():
-                log(f"aur: {e} failed, keeping the previous build")
-                for f in [*files.read_text().split(), files.name]:
-                    os.link(prev / f, out / f)
-            else:
-                log(f"aur: {e} failed and has no previous build")
+        failed.append(e)
+        files = prev / f".{name}.files" if name else None
+        if files and files.is_file():
+            log(f"aur: {e} not built, keeping the previous build")
+            for f in [*files.read_text().split(), files.name]:
+                os.link(prev / f, out / f)
+        else:
+            log(f"aur: {e} not built and has no previous build")
     # the db from scratch over everything that ended up here (built and carried over)
-    subprocess.run([*run, "-e", f"OWNER={owner}", img, "bash", "-euc", INDEX], check=True)
+    subprocess.run([*run, "-e", f"OWNER={owner}", img if ready else cfg.builder_image, "bash", "-euc", INDEX],
+                   check=True)
     for f in ("aur.db", "aur.files"):  # real files, not symlinks: they travel in chunks
         p = out / f
         if p.is_symlink():
