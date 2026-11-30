@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -13,14 +14,25 @@ import typer
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn
 
-from .chunk import State
-from .config import DEFAULT_CONFIG, default_yaml, load
+from .chunk import State, reset as reset_state
+from .config import DEFAULT_CONFIG, Config, default_yaml, load
 from .format import parse_db
 from .sync import Downloader, human
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
 ConfigOpt = Annotated[Path, typer.Option("--config", "-c", envvar="ARCH_MIRROR_DOWNLOADER_CONFIG",
                                          help="YAML config")]
+
+
+def _lock(cfg: Config):
+    cfg.root.mkdir(parents=True, exist_ok=True)
+    lock = open(cfg.root / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"arch-mirror-downloader: another run holds {cfg.root}/.lock", file=sys.stderr)
+        raise typer.Exit(1)
+    return lock
 
 
 @app.command()
@@ -30,14 +42,23 @@ def sync(config: ConfigOpt = DEFAULT_CONFIG,
     """Move what's new upstream out to the outbox as chunks (what the timer runs)."""
     cfg = load(config)
     console = Console(stderr=True)
-    cfg.root.mkdir(parents=True, exist_ok=True)
-    lock = open(cfg.root / ".lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        console.print(f"arch-mirror-downloader: another run holds {cfg.root}/.lock")
-        raise typer.Exit(1)
+    lock = _lock(cfg)  # noqa: F841  held until exit
     raise typer.Exit(Downloader(cfg, console, console.is_terminal if verbose is None else verbose).sync())
+
+
+@app.command()
+def reset(config: ConfigOpt = DEFAULT_CONFIG,
+          aur: Annotated[bool, typer.Option("--aur", help="also drop the AUR builds (all rebuilt next sync)")] = False,
+          yes: Annotated[bool, typer.Option("--yes", "-y", help="don't ask")] = False) -> None:
+    """Forget what was shipped: the next sync downloads and ships everything again (base full).
+    For a lost chunk, or to test. Chunks already in the outbox are left alone."""
+    cfg = load(config)
+    lock = _lock(cfg)  # noqa: F841
+    if not yes:
+        typer.confirm(f"Forget everything shipped from {cfg.root}? The next sync sends the whole mirror again",
+                      abort=True)
+    reset_state(cfg, State(cfg.root / "state.db"), aur)
+    print(f"reset: the next sync sends everything again{' and rebuilds every AUR package' if aur else ''}")
 
 
 @app.command()

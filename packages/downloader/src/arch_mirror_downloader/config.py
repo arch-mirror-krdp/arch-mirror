@@ -42,7 +42,7 @@ class Config(BaseModel):
     chunk_limit: int = Field("40G", description="Largest chunk (K, M, G, T); a single bigger file goes alone.\n"
                                                 "Local disk needed: this + batch_size + ~1 GB + docker storage.")
     chunk_magic: str = Field("AMC1", description="Exactly 4 bytes at the start of every chunk; the receiver must match.")
-    chunk_prefix: str = Field("am-", description="Chunk file names: <prefix><seq><suffix>.")
+    chunk_prefix: str = Field("am-", description="Chunk file names: <prefix><YYYYmmdd-HHMMSS UTC>-<seq><suffix>.")
     chunk_suffix: str = Field(".amc", description="Chunk file name ending; the receiver must match.")
     user_agent: str = Field("pacman/7.0.0 (Linux x86_64) libalpm/15.0.0", description="Downloads identify as this.")
     parallel_downloads: int = Field(5, description="Files downloaded at once.")

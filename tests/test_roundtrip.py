@@ -225,7 +225,7 @@ def test_failed_move_reuses_the_number(env, monkeypatch):
     monkeypatch.setattr(chunk_mod.shutil, "move", real_move)
     assert send(dcfg) == 0
     names = sorted(p.name for p in dcfg.outbox.iterdir())
-    assert names == [f"am-{i:06d}.blob" for i in range(1, len(names) + 1)], names  # no gap, no .part
+    assert [n[-11:] for n in names] == [f"{i:06d}.blob" for i in range(1, len(names) + 1)], names  # no gap, no .part
     assert sorted(p.name for p in (dcfg.root / "messages").iterdir()) == [f"{n}.json" for n in names]
     assert recv(rcfg).current_id() == "1000"
 
@@ -266,3 +266,25 @@ def test_aur_rebuild_plan(tmp_path):
     # an unreachable AUR doesn't rebuild everything
     assert plan(cfg, {**src, "tool": "unknown"}, rec, aur, idx, log.append) == set()
     assert plan(cfg.model_copy(update={"aur_rebuild": "always"}), src, rec, aur, idx, log.append) == set(cfg.aur)
+
+
+def test_chunk_names_and_reset(env):
+    """Names carry the time, so even a fresh state db (seq back to 1) never reuses one; reset resends
+    everything."""
+    import re
+    from arch_mirror_downloader.chunk import reset
+    mirror, dcfg, rcfg = env
+    for i in range(3):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    first = sorted(p.name for p in dcfg.outbox.iterdir())
+    assert all(re.fullmatch(r"am-\d{8}-\d{6}-\d{6}\.blob", n) for n in first), first
+    assert recv(rcfg).current_id() == "1000"
+    reset(dcfg, State(dcfg.root / "state.db"), aur=False)
+    assert send(dcfg) == 0
+    second = sorted(set(p.name for p in dcfg.outbox.iterdir()) - set(first))
+    assert len(second) == len(first) and second > first  # all of it again, new names, sorting after
+    r = recv(rcfg)  # base full: the receiver takes the resend; the repeat id 1000 becomes 1000r2
+    assert r.current_id() == "1000r2"
+    assert (rcfg.root / "snapshots/1000").is_dir()  # the published one was not replaced

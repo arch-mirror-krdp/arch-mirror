@@ -223,6 +223,12 @@ class Receiver:
 
     def publish(self, final: Final, pkgs: dict[str, list[FileEntry]]) -> None:
         root = self.cfg.root
+        # a published snapshot is never replaced (current may point at it): a repeat id, e.g. after
+        # the downloader was reset, gets the next free suffix
+        sid, n = final.id, 2
+        while (root / "snapshots" / sid).exists():
+            sid, n = f"{final.id.split('r')[0]}r{n}", n + 1
+        final = final.model_copy(update={"id": sid})
         prev: dict[tuple[str, str], str] = {}
         if (root / "current").is_dir():
             for r in final.repos:
@@ -234,7 +240,6 @@ class Receiver:
                                                if not p.name.startswith(".")))
         write_site(self.incoming, snap, self.cfg)
         dest = root / "snapshots" / final.id
-        shutil.rmtree(dest, ignore_errors=True)
         self.incoming.rename(dest)
         os.utime(dest)  # kept snapshots are pruned oldest-published first
         tmp = root / "current.new"

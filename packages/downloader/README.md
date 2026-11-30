@@ -14,7 +14,8 @@ Each `sync`:
    repo, the databases and the snapshot's file list.
 
 A chunk is `chunk_magic` (4 bytes) + a tar whose last member, `message.json`, lists every file
-with its sha256. Files are named `<chunk_prefix><seq><chunk_suffix>`. A sqlite db in `root`
+with its sha256. Files are named `<chunk_prefix><YYYYmmdd-HHMMSS>-<seq><chunk_suffix>` (UTC; unique even after a
+reset). A sqlite db in `root`
 records the newest version of each package that has left (written only after its chunk moved),
 so reruns fetch only what's new, and an interrupted run continues the open chunk.
 
@@ -41,6 +42,7 @@ The outbox must be writable by the `arch-mirror` user.
 arch-mirror-downloader sync            # what the timer runs; progress bars on a terminal
 arch-mirror-downloader status          # last snapshot shipped, packages moved, open chunk
 arch-mirror-downloader rank            # which upstreams carry every repo, fastest first
+arch-mirror-downloader reset           # forget what was shipped; next sync sends everything
 arch-mirror-downloader default-config  # commented default config (YAML) on stdout
 ```
 
@@ -48,4 +50,6 @@ arch-mirror-downloader default-config  # commented default config (YAML) on stdo
 or nothing new, 2 shipped but an AUR build failed (that package keeps its previous build), 1 no
 upstream could deliver.
 
-If a chunk is lost on the way, delete `root/state.db`: the next sync sends everything again.
+`arch-mirror-downloader reset` forgets what was shipped: the next sync downloads and ships the
+whole mirror again, and the receiver takes it as a fresh snapshot. Use it if a chunk was lost on
+the way, or to test. `--aur` also drops the AUR builds, so all are rebuilt.

@@ -62,6 +62,18 @@ def _member(f: BinaryIO, name: str, src: BinaryIO, size: int) -> None:
     f.write(b"\0" * (-size % 512))
 
 
+def reset(cfg: Config, state: State, aur: bool) -> None:
+    """Forget what was shipped: the next sync sends everything again, as a full snapshot."""
+    state.db.execute("DELETE FROM moved")
+    state.db.execute("DELETE FROM pending")
+    for k in ("last_id", "last_stamp", "aur_state", "shipping") + (("aur_builds",) if aur else ()):
+        state.set(k, None)
+    state.commit()
+    (cfg.root / "chunk.open").unlink(missing_ok=True)
+    if aur:
+        shutil.rmtree(cfg.root / "aur", ignore_errors=True)
+
+
 class Chunk:
     def __init__(self, cfg: Config, state: State, log: Callable[[str], None]):
         self.cfg, self.state, self.log = cfg, state, log
@@ -121,7 +133,9 @@ class Chunk:
     def ship(self, final: Final | None = None) -> str:
         """Close the chunk with its message.json, move it to the outbox, start the next one."""
         seq = int(self.state.get("seq", "0") or 0) + 1
-        name = f"{self.cfg.chunk_prefix}{seq:06d}{self.cfg.chunk_suffix}"
+        # the UTC time keeps names unique (and in order) even after a reset starts seq over
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        name = f"{self.cfg.chunk_prefix}{stamp}-{seq:06d}{self.cfg.chunk_suffix}"
         rows = self.state.db.execute(
             "SELECT path, sha256, size, repo, name, version FROM pending ORDER BY end_offset").fetchall()
         files = [FileEntry(path=r[0], sha256=r[1], size=r[2], repo=r[3], name=r[4], version=r[5]) for r in rows]
