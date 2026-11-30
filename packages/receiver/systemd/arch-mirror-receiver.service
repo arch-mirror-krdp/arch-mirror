@@ -1,0 +1,19 @@
+[Unit]
+Description=Build the served Arch Linux mirror from arriving chunks (arch-mirror-receiver)
+Documentation=https://github.com/arch-mirror-krdp/arch-mirror
+After=network-online.target remote-fs.target
+
+[Service]
+User=arch-mirror
+Group=arch-mirror
+ExecStart=/usr/local/bin/arch-mirror-receiver watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

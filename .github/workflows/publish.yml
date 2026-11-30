@@ -1,0 +1,33 @@
+# Push a tag to publish one package to PyPI (trusted publishing: no token stored):
+#   git tag downloader-v0.1.0 && git push github downloader-v0.1.0
+#   git tag receiver-v0.1.0   && git push github receiver-v0.1.0
+# The tag's version must match the package's pyproject.toml. The system test is manual and local.
+name: publish
+
+on:
+  push:
+    tags: ["downloader-v*", "receiver-v*"]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Unit tests
+        run: uv run pytest -q
+      - name: Build
+        run: |
+          case "$GITHUB_REF_NAME" in
+            downloader-v*) pkg=arch-mirror-downloader ;;
+            receiver-v*)   pkg=arch-mirror-receiver ;;
+          esac
+          version=$(uv version --package "$pkg" --short)
+          [ "${GITHUB_REF_NAME#*-v}" = "$version" ] || { echo "tag $GITHUB_REF_NAME != $pkg $version" >&2; exit 1; }
+          uv build --package "$pkg" --out-dir dist
+      - name: Publish
+        run: uv publish dist/*
