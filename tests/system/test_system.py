@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from arch_mirror_receiver.format import parse_db
 
 pytestmark = pytest.mark.system
 
@@ -60,78 +61,160 @@ def work():
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_core_through_a_one_way_hop(images, work):
-    w = {k: str(v) for k, v in work.items()}
-    (work["conf"] / "downloader.yaml").write_text(yaml.safe_dump({
-        "root": w["state"], "outbox": w["write"], "upstreams": [UPSTREAM], "repos": ["core"],
-        "chunk_limit": "100M", "chunk_magic": MAGIC, "chunk_suffix": SUFFIX, "aur": ["pfetch"]}))
-    (work["conf"] / "receiver.yaml").write_text(yaml.safe_dump({
-        "inbox": w["read"], "root": w["out"], "chunk_magic": MAGIC, "chunk_suffix": SUFFIX,
-        "poll_interval": 2, "settle_seconds": 3, "title": "System test mirror"}))
-    run = ["run", "--security-opt", "label=disable", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
-    vol = lambda k, mode="rw": ["-v", f"{w[k]}:{w[k]}:{mode}"]  # noqa: E731
-    mover, receiver = f"arch-mirror-test-mover-{TAG}", f"arch-mirror-test-receiver-{TAG}"
-    sock = "/var/run/docker.sock"
+class Hop:
+    """downloader -> mover (optionally dropping one chunk) -> receiver, on the work dirs."""
 
-    docker(*run, "-d", "--name", mover, *vol("write"), *vol("read"), "-v", f"{HERE / 'mover.py'}:/mover.py:ro",
-           "docker.io/library/python:3.14-slim", "python", "/mover.py", w["write"], w["read"], SUFFIX,
-           stdout=subprocess.DEVNULL)
-    docker(*run, "-d", "--name", receiver, *vol("read", "ro"), *vol("out"), *vol("conf", "ro"),
-           images["receiver"], "watch", "-c", f"{w['conf']}/receiver.yaml", stdout=subprocess.DEVNULL)
+    def __init__(self, images: dict[str, str], work: dict[str, Path], aur: list[str], drop: int = 0):
+        self.images, self.work = images, work
+        self.w = w = {k: str(v) for k, v in work.items()}
+        (work["conf"] / "downloader.yaml").write_text(yaml.safe_dump({
+            "root": w["state"], "outbox": w["write"], "upstreams": [UPSTREAM], "repos": ["core"],
+            "chunk_limit": "100M", "chunk_magic": MAGIC, "chunk_suffix": SUFFIX, "aur": aur}))
+        (work["conf"] / "receiver.yaml").write_text(yaml.safe_dump({
+            "inbox": w["read"], "root": w["out"], "chunk_magic": MAGIC, "chunk_suffix": SUFFIX,
+            "poll_interval": 2, "settle_seconds": 3, "title": "System test mirror"}))
+        self.run = ["run", "--security-opt", "label=disable", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+        self.mover, self.receiver = f"arch-mirror-test-mover-{TAG}", f"arch-mirror-test-receiver-{TAG}"
+        docker(*self.run, "-d", "--name", self.mover, *self.vol("write"), *self.vol("read"),
+               "-v", f"{HERE / 'mover.py'}:/mover.py:ro", "docker.io/library/python:3.14-slim",
+               "python", "/mover.py", w["write"], w["read"], SUFFIX, str(drop), stdout=subprocess.DEVNULL)
+        docker(*self.run, "-d", "--name", self.receiver, *self.vol("read", "ro"), *self.vol("out"),
+               *self.vol("conf", "ro"), images["receiver"], "watch", "-c", f"{w['conf']}/receiver.yaml",
+               stdout=subprocess.DEVNULL)
 
-    def sync() -> subprocess.CompletedProcess:
-        return subprocess.run(["docker", *run, "--rm", "--group-add", str(os.stat(sock).st_gid), "-v", f"{sock}:{sock}",
-                               *vol("state"), *vol("write"), *vol("conf", "ro"), images["downloader"],
-                               "sync", "--quiet", "-c", f"{w['conf']}/downloader.yaml"],
+    def vol(self, k: str, mode: str = "rw") -> list[str]:
+        return ["-v", f"{self.w[k]}:{self.w[k]}:{mode}"]
+
+    def downloader(self, *args: str) -> subprocess.CompletedProcess:
+        sock = "/var/run/docker.sock"
+        return subprocess.run(["docker", *self.run, "--rm", "--group-add", str(os.stat(sock).st_gid),
+                               "-v", f"{sock}:{sock}", *self.vol("state"), *self.vol("write"), *self.vol("conf", "ro"),
+                               self.images["downloader"], *args, "-c", f"{self.w['conf']}/downloader.yaml"],
                               text=True, capture_output=True, timeout=3600)
 
-    try:
-        r = sync()
+    def sync(self) -> str:
+        """One sync that must ship or find nothing new; the snapshot id it leaves as last shipped."""
+        r = self.downloader("sync", "--quiet")
         print(r.stderr[-4000:])
         assert r.returncode == 0, r.stderr[-2000:]
-        sid = sqlite3.connect(work["state"] / "state.db").execute(
+        return sqlite3.connect(self.work["state"] / "state.db").execute(
             "SELECT value FROM meta WHERE key = 'last_id'").fetchone()[0]
 
-        # the receiver publishes once every chunk has come across
-        snap_file = work["out"] / "current/snapshot.json"
+    def alive(self) -> None:
+        assert docker("inspect", "-f", "{{.State.Running}}", self.receiver,
+                      capture_output=True).stdout.strip() == "true"
+
+    def published(self, sid: str) -> dict:
+        """Wait for the receiver to publish sid; its snapshot.json."""
+        snap_file = self.work["out"] / "current/snapshot.json"
         deadline = time.time() + 900
         while not (snap_file.is_file() and json.loads(snap_file.read_text())["id"] == sid):
             assert time.time() < deadline, f"receiver never published {sid}"
-            assert docker("inspect", "-f", "{{.State.Running}}", receiver, capture_output=True).stdout.strip() == "true"
+            self.alive()
             time.sleep(2)
-        snap = json.loads(snap_file.read_text())
+        return json.loads(snap_file.read_text())
 
-        # chunks: magic, suffix, size limit (a single package bigger than the limit may go alone)
-        chunks = sorted(work["read"].iterdir())
-        assert not list(work["write"].iterdir()), "mover left chunks behind"
-        assert len(chunks) >= 15 and all(c.name.endswith(SUFFIX) for c in chunks)
-        for c in chunks:
-            with open(c, "rb") as f:
-                assert f.read(4) == MAGIC.encode(), c
-            assert c.stat().st_size <= LIMIT + 2 * 2**20 or len(json.loads(
-                (work["out"] / "messages" / f"{c.name}.json").read_text())["files"]) <= 2, c
+    def all_taken(self) -> None:
+        """Wait until the mover is done and the receiver has looked at every chunk that came across."""
+        deadline = time.time() + 900
+        while True:
+            arrived = {c.name for c in self.work["read"].iterdir()}
+            seen = dict(sqlite3.connect(f"file:{self.work['out']}/receiver.db?mode=ro", uri=True).execute(
+                "SELECT name, status FROM chunks")) if (self.work["out"] / "receiver.db").exists() else {}
+            if not list(self.work["write"].iterdir()) and arrived and arrived <= set(seen):
+                assert all(v == "ok" for v in seen.values()), seen
+                return
+            assert time.time() < deadline, "receiver never took every chunk"
+            self.alive()
+            time.sleep(2)
 
-        # the served repo and its page
-        assert {r["name"] for r in snap["repos"]} == {"core", "aur"}
-        assert [p["name"] for p in snap["aur"]] == ["pfetch"]
-        page = (work["out"] / "current/index.html").read_text()
-        assert sid in page and "pfetch" in page and (work["out"] / "current/style.css").is_file()
-
-        # a real pacman installs from it, signatures checked
-        conf = ("[options]\nArchitecture = auto\nSigLevel = Required DatabaseOptional\n"
-                "[core]\nServer = file:///mirror/current/$repo/os/$arch\n"
-                "[aur]\nSigLevel = Optional TrustAll\nServer = file:///mirror/current/$repo/os/$arch\n")
-        docker("run", "--rm", "--security-opt", "label=disable", "-v", f"{w['out']}:/mirror:ro",
+    def pacman(self, script: str, conf: str) -> None:
+        """A real pacman in an Arch container, the mirror at /mirror, signatures checked."""
+        docker("run", "--rm", "--security-opt", "label=disable", "-v", f"{self.w['out']}:/mirror:ro",
                "docker.io/archlinux/archlinux:base", "bash", "-euc",
                f"printf '{conf}' > /etc/pacman.conf; pacman-key --init >/dev/null 2>&1; "
                "pacman-key --populate archlinux >/dev/null 2>&1; pacman -Sy --noconfirm archlinux-keyring >/dev/null; "
-               "pacman -S --noconfirm pfetch nano >/dev/null; pfetch >/dev/null; nano --version | head -1")
+               + script)
 
-        # nothing new (or a small update if upstream moved meanwhile): either way a clean run
-        r = sync()
-        assert r.returncode == 0, r.stderr[-2000:]
-        assert "already at upstream state" in r.stderr or "shipped snapshot" in r.stderr
-    finally:
-        logs = subprocess.run(["docker", "logs", receiver], capture_output=True, text=True)
-        print("--- receiver log ---\n" + (logs.stdout + logs.stderr)[-4000:])
-        subprocess.run(["docker", "rm", "-f", mover, receiver], capture_output=True)
+    def close(self) -> None:
+        for c in (self.mover, self.receiver):
+            logs = subprocess.run(["docker", "logs", c], capture_output=True, text=True)
+            print(f"--- {c} log ---\n" + (logs.stdout + logs.stderr)[-4000:])
+        subprocess.run(["docker", "rm", "-f", self.mover, self.receiver], capture_output=True)
+
+
+CORE = ("[options]\nArchitecture = auto\nSigLevel = Required DatabaseOptional\n"
+        "[core]\nServer = file:///mirror/current/$repo/os/$arch\n")
+
+
+@pytest.fixture
+def hop(images, work, request):
+    h = Hop(images, work, **getattr(request, "param", {}))
+    yield h
+    h.close()
+
+
+@pytest.mark.parametrize("hop", [{"aur": ["pfetch"]}], indirect=True)
+def test_core_through_a_one_way_hop(hop):
+    work = hop.work
+    sid = hop.sync()
+    snap = hop.published(sid)  # once every chunk has come across
+
+    # chunks: magic, suffix, size limit (a single package bigger than the limit may go alone)
+    chunks = sorted(work["read"].iterdir())
+    assert not list(work["write"].iterdir()), "mover left chunks behind"
+    assert len(chunks) >= 15 and all(c.name.endswith(SUFFIX) for c in chunks)
+    for c in chunks:
+        with open(c, "rb") as f:
+            assert f.read(4) == MAGIC.encode(), c
+        assert c.stat().st_size <= LIMIT + 2 * 2**20 or len(json.loads(
+            (work["out"] / "messages" / f"{c.name}.json").read_text())["files"]) <= 2, c
+
+    # the served repo and its page
+    assert {r["name"] for r in snap["repos"]} == {"core", "aur"}
+    assert [p["name"] for p in snap["aur"]] == ["pfetch"]
+    page = (work["out"] / "current/index.html").read_text()
+    assert sid in page and "pfetch" in page and (work["out"] / "current/style.css").is_file()
+
+    hop.pacman("pacman -S --noconfirm pfetch nano >/dev/null; pfetch >/dev/null; nano --version | head -1",
+               CORE + "[aur]\nSigLevel = Optional TrustAll\nServer = file:///mirror/current/$repo/os/$arch\n")
+
+    # nothing new (or a small update if upstream moved meanwhile): either way a clean run
+    r = hop.downloader("sync", "--quiet")
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "already at upstream state" in r.stderr or "shipped snapshot" in r.stderr
+
+
+@pytest.mark.parametrize("hop", [{"aur": [], "drop": 3}], indirect=True)
+def test_resend_a_lost_chunk(hop):
+    """The link loses a chunk of the first snapshot: nothing is published; after `resend` the next
+    sync's snapshot gets through, the lost packages with it."""
+    work = hop.work
+    first = hop.sync()
+    hop.all_taken()
+    shipped = {p.name.removesuffix(".json") for p in (work["state"] / "messages").iterdir()}
+    lost = shipped - {c.name for c in work["read"].iterdir()}
+    assert len(lost) == 1, lost
+    lost_name = lost.pop()
+    assert not (work["out"] / "current").exists(), "published without the lost chunk"
+    lost_pkgs = [f["name"] for f in json.loads((work["state"] / "messages" / f"{lost_name}.json").read_text())["files"]
+                 if f["name"]]
+    assert lost_pkgs
+
+    r = hop.downloader("resend", lost_name)
+    assert r.returncode == 0, r.stderr
+    print(r.stdout)
+    sid = hop.sync()
+    assert sid != first
+    hop.published(sid)
+    # every package of the lost chunk is served (in whatever version upstream has now), and pacman
+    # fetches them from the mirror, checking signatures and checksums
+    cur = work["out"] / "current"
+    served = {e.name: e for e in parse_db(cur / "core/os/x86_64/core.db", "core")}
+    gone = [n for n in lost_pkgs if n not in served]  # dropped from core upstream meanwhile
+    assert len(gone) < len(lost_pkgs), gone
+    for n in lost_pkgs:
+        if n in served:
+            assert (cur / served[n].path).is_file() and (cur / f"{served[n].path}.sig").is_file(), n
+    hop.pacman(f"pacman -Swdd --noconfirm {' '.join(n for n in lost_pkgs if n in served)} >/dev/null; "
+               "echo lost packages fetched and verified", CORE)

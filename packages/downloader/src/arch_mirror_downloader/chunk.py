@@ -66,12 +66,37 @@ def reset(cfg: Config, state: State, aur: bool) -> None:
     """Forget what was shipped: the next sync sends everything again, as a full snapshot."""
     state.db.execute("DELETE FROM moved")
     state.db.execute("DELETE FROM pending")
-    for k in ("last_id", "last_stamp", "aur_state", "shipping") + (("aur_builds",) if aur else ()):
+    for k in ("last_id", "last_stamp", "aur_state", "shipping", "resent_from") + (("aur_builds",) if aur else ()):
         state.set(k, None)
     state.commit()
     (cfg.root / "chunk.open").unlink(missing_ok=True)
+    shutil.rmtree(cfg.root / "messages", ignore_errors=True)  # chunks from before can't be resent
     if aur:
         shutil.rmtree(cfg.root / "aur", ignore_errors=True)
+
+
+def resend(cfg: Config, state: State, name: str) -> list[str]:
+    """Forget that chunk `name` left: the next sync sends its packages again, as they are upstream now.
+
+    The next snapshot is base full, which the receiver builds on whatever it has published, so it
+    must carry everything the receiver may lack: the lost chunk's whole snapshot (a full base drops
+    what the receiver had gathered of it) and all shipped since. Returns the chunks forgotten."""
+    Chunk(cfg, state, lambda _: None)  # finish an interrupted ship first, so its rows are in moved
+    msgs = cfg.root / "messages"
+    if not (msgs / f"{name}.json").is_file():
+        raise ValueError(f"no chunk {name} shipped (since the last reset)")
+    shipped = sorted((Message.model_validate_json(p.read_text()) for p in msgs.glob("*.json")),
+                     key=lambda m: m.chunk)
+    i = [m.chunk for m in shipped].index(name)
+    while i > 0 and shipped[i - 1].final is None:  # back to the first chunk of its snapshot
+        i -= 1
+    forget = [m.chunk for m in shipped[i:]]
+    state.db.executemany("DELETE FROM moved WHERE chunk = ?", [(c,) for c in forget])
+    # the next snapshot id must still sort after every id shipped (see sync)
+    state.set("resent_from", state.get("resent_from") or state.get("last_id"))
+    state.set("last_id", None)  # base full
+    state.commit()
+    return forget
 
 
 class Chunk:

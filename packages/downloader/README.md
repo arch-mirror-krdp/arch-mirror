@@ -42,6 +42,7 @@ The outbox must be writable by the `arch-mirror` user.
 arch-mirror-downloader sync            # what the timer runs; progress bars on a terminal
 arch-mirror-downloader status          # last snapshot shipped, packages moved, open chunk
 arch-mirror-downloader rank            # which upstreams carry every repo, fastest first
+arch-mirror-downloader resend CHUNK    # CHUNK was lost; next sync sends its packages again
 arch-mirror-downloader reset           # forget what was shipped; next sync sends everything
 arch-mirror-downloader default-config  # commented default config (YAML) on stdout
 arch-mirror-downloader --install-completion   # tab completion for your shell (bash, zsh, fish)
@@ -51,6 +52,12 @@ arch-mirror-downloader --install-completion   # tab completion for your shell (b
 or nothing new, 2 shipped but an AUR build failed (that package keeps its previous build), 1 no
 upstream could deliver.
 
+`arch-mirror-downloader resend CHUNK` is for a chunk that never arrived. The next sync ships a
+base full snapshot: the receiver takes it whatever it has, building on its current snapshot. It
+carries, in their current upstream versions, every package of the lost chunk's snapshot and of
+all chunks shipped since, so it works even if the chunk did arrive after all.
+
 `arch-mirror-downloader reset` forgets what was shipped: the next sync downloads and ships the
-whole mirror again, and the receiver takes it as a fresh snapshot. Use it if a chunk was lost on
-the way, or to test. `--aur` also drops the AUR builds, so all are rebuilt.
+whole mirror again, and the receiver takes it as a fresh snapshot. Use it to test, or when
+`resend` can't help (chunks from before a reset). `--aur` also drops the AUR builds, so all are
+rebuilt.

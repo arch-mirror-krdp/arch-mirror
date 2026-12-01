@@ -118,7 +118,9 @@ class Downloader:
             if have and s < int(have):  # mirrors lag by different amounts; never roll back
                 self.log(f"{m}: behind ({s} < {have})")
                 continue
-            if have and s == int(have) and new_state == self.state.get("aur_state", ""):
+            # last_id, not have: after a resend it names an older snapshot, and this one must still ship
+            last_id = self.state.get("last_id", "") or ""
+            if last_id.split("r")[0] == str(s) and new_state == self.state.get("aur_state", ""):
                 self.log(f"already at upstream state {s}")
                 return 0
             try:
@@ -192,7 +194,7 @@ class Downloader:
                     chunk.add(src, [FileEntry(path=f"{r}/os/x86_64/{f}", sha256=sha, size=p.stat().st_size, repo=r)])
             manifest = sorted({e.path for e in wanted} | {f"{e.path}.sig" for e in wanted} | {e.path for e in aur}
                               | {f"{r}/os/x86_64/{r}.{k}" for r in repos for k in ("db", "files")})
-            last = self.state.get("last_id", "") or ""
+            last = self.state.get("resent_from") or self.state.get("last_id", "") or ""
             sid = str(s)
             if last.split("r")[0] == sid:  # same upstream state rebuilt (AUR list or PKGBUILD changed)
                 n = int(last.split("r")[1]) if "r" in last else 1
@@ -204,6 +206,7 @@ class Downloader:
             self.state.set("last_id", sid)
             self.state.set("last_stamp", str(s))
             self.state.set("aur_state", new_state)
+            self.state.set("resent_from", None)
             self.state.commit()
             self.log(f"shipped snapshot {sid} (upstream {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(s))})")
             return aur_rc

@@ -288,3 +288,59 @@ def test_chunk_names_and_reset(env):
     r = recv(rcfg)  # base full: the receiver takes the resend; the repeat id 1000 becomes 1000r2
     assert r.current_id() == "1000r2"
     assert (rcfg.root / "snapshots/1000").is_dir()  # the published one was not replaced
+
+
+def test_resend_lost_chunk(env):
+    """A lost chunk's snapshot and all shipped since go again (as upstream has them now) as a base full
+    snapshot, which the receiver takes whatever it has, even if the chunk wasn't lost after all."""
+    import json
+    from arch_mirror_downloader.chunk import resend
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    first = sorted(dcfg.outbox.iterdir())
+    mirror.pkg("core", "c5", "1.1-1")
+    mirror.publish(1001)
+    assert send(dcfg) == 0
+    second = sorted(set(dcfg.outbox.iterdir()) - set(first))
+    lost = first[1]
+    lost_pkgs = [f["name"] for f in json.loads((dcfg.root / "messages" / f"{lost.name}.json").read_text())["files"]
+                 if f["name"]]
+    lost.unlink()
+    assert recv(rcfg).current_id() == "none"  # 1000 lacks files, 1001's chunk waits for 1000
+
+    mirror.pkg("core", lost_pkgs[0], "1.2-1")  # upstream moved on meanwhile
+    mirror.publish(1002)
+    with pytest.raises(ValueError):
+        resend(dcfg, State(dcfg.root / "state.db"), "nope.blob")
+    assert resend(dcfg, State(dcfg.root / "state.db"), lost.name) == [c.name for c in first + second]
+
+    def ship() -> set[str]:
+        before = set(dcfg.outbox.iterdir())
+        assert send(dcfg) == 0
+        sent = set()
+        for c in sorted(set(dcfg.outbox.iterdir()) - before):
+            with open(c, "rb") as f:
+                f.read(4)
+                sent |= {n.rsplit("/", 1)[1].rsplit("-", 3)[0] for n in tarfile.open(fileobj=f, mode="r|").getnames()
+                         if n.endswith(".pkg.tar.zst")}
+        return sent
+    assert ship() == {f"c{i}" for i in range(6)}
+    r = recv(rcfg)
+    assert r.current_id() == "1002"
+    assert (rcfg.root / f"current/core/os/x86_64/{lost_pkgs[0]}-1.2-1-x86_64.pkg.tar.zst").is_file()
+    assert (rcfg.root / "current/core/os/x86_64/c5-1.1-1-x86_64.pkg.tar.zst").is_file()
+    assert ship() == set()  # settled
+
+    # a false alarm (the receiver has it all), upstream unchanged: still taken, under a new id
+    mirror.pkg("core", "c0", "1.3-1")
+    mirror.publish(1003)
+    assert ship() == {"c0"}
+    assert recv(rcfg).current_id() == "1003"
+    last = sorted(p.name for p in (dcfg.root / "messages").iterdir())[-1].removesuffix(".json")
+    assert resend(dcfg, State(dcfg.root / "state.db"), last) == [last]
+    assert ship() == {"c0"}
+    assert recv(rcfg).current_id() == "1003r2"
+    assert ship() == set()
