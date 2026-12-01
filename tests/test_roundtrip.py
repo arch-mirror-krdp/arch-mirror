@@ -388,3 +388,42 @@ def test_lost_chunk_turns_up_after_resend(env):
     assert send(dcfg) == 0
     assert recv(rcfg).current_id() == "1002"
     assert json.loads((dcfg.root / "messages" / f"{sorted(dcfg.outbox.iterdir())[-1].name}.json").read_text())["stale"] == []
+
+
+def test_download_limit(env):
+    import time
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")  # 6 x 60 KiB, plus sigs and dbs
+    mirror.publish(1000)
+    t = time.monotonic()
+    assert send(dcfg.model_copy(update={"download_limit": parse_size("200K")})) == 0
+    assert time.monotonic() - t >= 1.5  # 360 KiB at 200 KiB/s
+    assert recv(rcfg).current_id() == "1000"
+
+
+def test_outbox_wait(env, tmp_path):
+    """With outbox_wait, at most one chunk is ever in the outbox: the next waits until it's taken."""
+    import time
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    dcfg = dcfg.model_copy(update={"outbox_wait": True})
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    result: list[int] = []
+    th = threading.Thread(target=lambda: result.append(send(dcfg)))
+    th.start()
+    most = 0
+    while th.is_alive() or (dcfg.outbox.is_dir() and any(dcfg.outbox.iterdir())):
+        if dcfg.outbox.is_dir():
+            out = [p for p in dcfg.outbox.iterdir() if p.suffix == ".blob"]
+            most = max(most, len(out))
+            time.sleep(0.3)  # a slow transfer
+            for p in out:
+                p.rename(inbox / p.name)
+        time.sleep(0.05)
+    th.join()
+    assert result == [0] and most == 1 and len(list(inbox.iterdir())) >= 2
+    assert recv(rcfg.model_copy(update={"inbox": inbox})).current_id() == "1000"

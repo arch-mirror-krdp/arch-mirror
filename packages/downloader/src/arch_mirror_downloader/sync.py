@@ -44,6 +44,7 @@ class Downloader:
         cfg.root.mkdir(parents=True, exist_ok=True)
         self.state = State(cfg.root / "state.db")
         self.http = client(cfg)
+        self._pace, self._next = threading.Lock(), 0.0
 
     def log(self, msg: str) -> None:
         self.console.print(f"arch-mirror-downloader: {msg}", markup=False, highlight=False, soft_wrap=True)
@@ -66,10 +67,21 @@ class Downloader:
             for b in r.iter_bytes(1 << 20):
                 h.update(b)
                 f.write(b)
+                self._throttle(len(b))
                 if self._progress is not None:
                     self._progress.advance(self._task, len(b))
         part.replace(dest)
         return h.hexdigest()
+
+    def _throttle(self, n: int) -> None:
+        """Hold this download until n more bytes fit under download_limit (shared by all threads)."""
+        if not self.cfg.download_limit:
+            return
+        with self._pace:
+            now = time.monotonic()
+            self._next = max(self._next, now) + n / self.cfg.download_limit  # idle time earns no burst
+            wait = self._next - now
+        time.sleep(wait)
 
     _progress: Progress | None = None
     _task = None

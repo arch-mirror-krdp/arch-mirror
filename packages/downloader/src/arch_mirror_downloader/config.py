@@ -28,7 +28,7 @@ class Config(BaseModel):
 
     root: Path = Field(Path("/var/lib/arch-mirror-downloader"),
                        description="State db, databases, AUR builds and the chunk being filled.")
-    outbox: Path = Field(description="Finished chunks are moved here (one-way: never read back).",
+    outbox: Path = Field(description="Finished chunks are moved here (only read with outbox_wait).",
                          examples=[Path("/mnt/oneway")])
     upstreams: list[str] = Field(
         ["https://at.arch.mirror.kescher.at/", "https://mirror.accum.se/mirror/archlinux/",
@@ -48,6 +48,10 @@ class Config(BaseModel):
     parallel_downloads: int = Field(5, description="Files downloaded at once.")
     batch_size: int = Field("1G", description="Most bytes downloaded but not yet packed into the chunk (local disk\n"
                                               "on top of chunk_limit). Downloads go on while the chunk is written.")
+    download_limit: int = Field(0, description="Most bytes per second downloaded from upstream, all downloads\n"
+                                               "together (K, M, G); 0 = no limit. AUR builds are not limited.")
+    outbox_wait: bool = Field(False, description="Ship a chunk only once the outbox has no chunk in it (the transfer\n"
+                                                 "took the last one). Downloading goes on meanwhile, up to batch_size.")
     aur: list[str] = Field([], description=(
         "Packages built first each run, against live upstream, in throwaway containers (in order):\n"
         "  name                 an AUR package\n"
@@ -65,7 +69,7 @@ class Config(BaseModel):
                                description="Builder base image (an Arch base-devel image).")
     aur_url: str = Field("https://aur.archlinux.org", description="Where AUR entries are fetched from.")
 
-    @field_validator("chunk_limit", "batch_size", mode="before")
+    @field_validator("chunk_limit", "batch_size", "download_limit", mode="before")
     @classmethod
     def _size(cls, v: int | str) -> int:
         return parse_size(v)

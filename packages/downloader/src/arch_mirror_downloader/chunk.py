@@ -159,6 +159,14 @@ class Chunk:
 
     def ship(self, final: Final | None = None) -> str:
         """Close the chunk with its message.json, move it to the outbox, start the next one."""
+        if self.cfg.outbox_wait:  # first, so a kill while waiting leaves the open chunk as it was
+            told = False
+            while self.cfg.outbox.is_dir() and any(p.name.endswith(self.cfg.chunk_suffix)
+                                                   for p in self.cfg.outbox.iterdir()):
+                if not told:
+                    self.log(f"waiting for the outbox to empty ({self.cfg.outbox}/)")
+                    told = True
+                time.sleep(2)
         seq = int(self.state.get("seq", "0") or 0) + 1
         # the UTC time keeps names unique (and in order) even after a reset starts seq over
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")

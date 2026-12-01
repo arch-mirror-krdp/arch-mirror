@@ -34,7 +34,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now arch-mirror-download
 
 `default-config` prints every setting with its default and what it does. The units in `systemd/`
 are in the [repository](https://github.com/arch-mirror-krdp/arch-mirror/tree/main/packages/downloader).
-The outbox must be writable by the `arch-mirror` user.
+The outbox must be writable by the `arch-mirror` user. `download_limit` caps the download rate;
+with `outbox_wait`, a chunk goes out only once the transfer has taken the previous one from the
+outbox (it must remove what it sends), so at most one chunk waits there.
 
 ## Use
 
