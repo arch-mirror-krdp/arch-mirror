@@ -58,6 +58,7 @@ class Config(BaseModel):
         "  local:<dir>          pkgbuild_dir/<dir>/PKGBUILD\n"
         "  git:<url>            a git repo with a PKGBUILD at the top\n"
         "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
+        "  git:<url>#<branch>   ... from that branch, not the default one (also with ::<path>)\n"
         "AUR PKGBUILDs are code from strangers: review what you list."))
     aur_rebuild: Literal["changed", "always"] = Field("changed", description=(
         "changed: rebuild an entry only when its source changed (new AUR version, edited local dir,\n"

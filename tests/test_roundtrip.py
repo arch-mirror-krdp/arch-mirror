@@ -427,3 +427,25 @@ def test_outbox_wait(env, tmp_path):
     th.join()
     assert result == [0] and most == 1 and len(list(inbox.iterdir())) >= 2
     assert recv(rcfg.model_copy(update={"inbox": inbox})).current_id() == "1000"
+
+
+def test_git_branch_entries(tmp_path):
+    import subprocess
+    from arch_mirror_downloader.aur import entry_name, sources
+    assert entry_name("git:https://h/me/krdp.git") == ("krdp", "https://h/me/krdp.git", "", "")
+    assert entry_name("git:git@github.com:me/pkgs.git#feature/x::krdp") == \
+        ("pkgs", "git@github.com:me/pkgs.git", "krdp", "feature/x")
+    # the rebuild check follows the branch's head, not the default branch's
+    repo = tmp_path / "pkgs"
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout  # noqa: E731
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main")
+    git("checkout", "-q", "-b", "dev")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "dev")
+    git("checkout", "-q", "main")  # HEAD: the default branch, as on a real remote
+    cfg = DConfig(outbox=tmp_path, aur=[f"git:{repo}", f"git:{repo}#dev", f"git:{repo}#nope"])
+    src = sources(cfg, None, print)
+    assert src[f"git:{repo}"] == git("rev-parse", "main")[:16]
+    assert src[f"git:{repo}#dev"] == git("rev-parse", "dev")[:16]
+    assert src[f"git:{repo}#nope"] == "unreachable"

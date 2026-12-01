@@ -34,7 +34,7 @@ if [ -d /local ]; then
   cp -r /local src && chown -R builder: src
 elif [ -n "$GIT" ]; then
   # SUB: a directory with the PKGBUILD, or a script in the repo that writes one to the dir it is given
-  su builder -c "git clone -q \"$GIT\" repo" || { echo "$P: cannot clone $GIT" >&2; exit 1; }
+  su builder -c "git clone -q ${BRANCH:+-b \"$BRANCH\"} \"$GIT\" repo" || { echo "$P: cannot clone $GIT ${BRANCH:+(branch $BRANCH)}" >&2; exit 1; }
   if [ -z "$SUB" ]; then mv repo src
   elif [ -d "repo/$SUB" ]; then mv "repo/$SUB" src
   else su builder -c "cd repo && \"./$SUB\" /home/builder/src" >&2; fi
@@ -64,23 +64,24 @@ chown -R "$OWNER" /aur
 """
 
 
-def entry_name(entry: str) -> tuple[str, str, str]:
-    """(name, git url, git subpath) of an aur list entry; name '' if invalid."""
-    git = sub = ""
+def entry_name(entry: str) -> tuple[str, str, str, str]:
+    """(name, git url, git subpath, git branch) of an aur list entry; name '' if invalid."""
+    git = sub = branch = ""
     if entry.startswith("local:"):
         name = entry[6:]
     elif entry.startswith("git:"):
         git, _, sub = entry[4:].partition("::")
+        git, _, branch = git.partition("#")  # '#' never occurs in a git url; '@' and '/' do
         name = re.sub(r"\.git$", "", re.split(r"[/:]", git)[-1])
     else:
         name = entry
     if not name or "/" in name or name.startswith("."):
         name = ""
-    return name, git, sub
+    return name, git, sub, branch
 
 
 def sources(cfg: Config, http: httpx.Client, log: Callable[[str], None]) -> dict[str, str]:
-    """What each entry's build is made from: its AUR version, its local dir's contents, its git HEAD."""
+    """What each entry's build is made from: its AUR version, its local dir's contents, its git branch head."""
     out: dict[str, str] = {}
     names = [e for e in cfg.aur if not e.startswith(("local:", "git:"))]
     published: dict[str, str] = {}
@@ -100,8 +101,9 @@ def sources(cfg: Config, http: httpx.Client, log: Callable[[str], None]) -> dict
                 h.update(str(f.relative_to(d)).encode() + b"\0" + f.read_bytes())
             out[e] = h.hexdigest()[:16]
         elif e.startswith("git:"):
-            url = e[4:].partition("::")[0]
-            r = subprocess.run(["git", "ls-remote", url, "HEAD"], capture_output=True, text=True, timeout=60)
+            _, url, _, branch = entry_name(e)
+            ref = f"refs/heads/{branch}" if branch else "HEAD"
+            r = subprocess.run(["git", "ls-remote", url, ref], capture_output=True, text=True, timeout=60)
             out[e] = r.stdout[:16] or "unreachable"
         else:
             out[e] = published.get(e, "not on the AUR")
@@ -225,7 +227,7 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
 
     failed = []
     for e in cfg.aur:
-        name, git, sub = entry_name(e)
+        name, git, sub, branch = entry_name(e)
         if e not in todo and built(prev, name):
             for p in [*built(prev, name), prev / f".{name}.files"]:
                 os.link(p, out / p.name)
@@ -242,7 +244,7 @@ def build_aur(cfg: Config, out: Path, prev: Path, tag: str, server: str, log: Ca
             log(f"aur: building {e}")
             src = ["-v", f"{cfg.pkgbuild_dir / name}:/local:ro"] if e.startswith("local:") else []
             # AUR PKGBUILDs are untrusted code: built as an unprivileged user in a throwaway container
-            env = {"P": name, "GIT": git, "SUB": sub, "REL": str(int(time.time())), "AUR_URL": cfg.aur_url,
+            env = {"P": name, "GIT": git, "SUB": sub, "BRANCH": branch, "REL": str(int(time.time())), "AUR_URL": cfg.aur_url,
                    "OWNER": owner, "V": "1" if verbose else ""}
             ok = subprocess.run([*run, *src, *[a for k, v in env.items() for a in ("-e", f"{k}={v}")],
                                  img, "bash", "-euc", BUILD]).returncode == 0
