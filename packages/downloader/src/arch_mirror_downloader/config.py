@@ -23,12 +23,31 @@ def parse_size(v: int | str) -> int:
     return int(float(m[1]) * _UNITS[m[2].upper()])
 
 
+class LocalEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    local: str
+
+
+class GitEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    git: str
+    branch: str = ""
+    path: str = ""
+
+    @field_validator("git")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        if not v or "#" in v or "::" in v:
+            raise ValueError("a git url, without # or ::")
+        return v
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
     root: Path = Field(Path("/var/lib/arch-mirror-downloader"),
                        description="State db, databases, AUR builds and the chunk being filled.")
-    outbox: Path = Field(description="Finished chunks are moved here (one-way: never read back).",
+    outbox: Path = Field(description="Finished chunks are moved here (only read with outbox_wait).",
                          examples=[Path("/mnt/oneway")])
     upstreams: list[str] = Field(
         ["https://at.arch.mirror.kescher.at/", "https://mirror.accum.se/mirror/archlinux/",
@@ -48,24 +67,29 @@ class Config(BaseModel):
     parallel_downloads: int = Field(5, description="Files downloaded at once.")
     batch_size: int = Field("1G", description="Most bytes downloaded but not yet packed into the chunk (local disk\n"
                                               "on top of chunk_limit). Downloads go on while the chunk is written.")
+    download_limit: int = Field(0, description="Most bytes per second downloaded from upstream, all downloads\n"
+                                               "together (K, M, G); 0 = no limit. AUR builds are not limited.")
+    outbox_wait: bool = Field(False, description="Ship a chunk only once the outbox has no chunk in it (the transfer\n"
+                                                 "took the last one). Downloading goes on meanwhile, up to batch_size.")
     aur: list[str] = Field([], description=(
         "Packages built first each run, against live upstream, in throwaway containers (in order):\n"
-        "  name                 an AUR package\n"
-        "  local:<dir>          pkgbuild_dir/<dir>/PKGBUILD\n"
-        "  git:<url>            a git repo with a PKGBUILD at the top\n"
-        "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
+        "  - name               an AUR package\n"
+        "  - local: <dir>       pkgbuild_dir/<dir>/PKGBUILD\n"
+        "  - git: <url>         a git repo with a PKGBUILD at the top, from its default branch\n"
+        "    branch: <branch>   ... from this branch instead (optional)\n"
+        "    path: <path>       ... in directory <path>, or written by script <path> (optional)\n"
         "AUR PKGBUILDs are code from strangers: review what you list."))
     aur_rebuild: Literal["changed", "always"] = Field("changed", description=(
         "changed: rebuild an entry only when its source changed (new AUR version, edited local dir,\n"
         "new git commit), one of its dependencies got a new version, or its last build failed.\n"
         "always: rebuild every entry on every run."))
-    pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local: entries live.")
+    pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local entries live.")
     docker: str = Field("docker", description="Container runtime for AUR builds.")
     builder_image: str = Field("docker.io/archlinux/archlinux:base-devel",
                                description="Builder base image (an Arch base-devel image).")
     aur_url: str = Field("https://aur.archlinux.org", description="Where AUR entries are fetched from.")
 
-    @field_validator("chunk_limit", "batch_size", mode="before")
+    @field_validator("chunk_limit", "batch_size", "download_limit", mode="before")
     @classmethod
     def _size(cls, v: int | str) -> int:
         return parse_size(v)
@@ -91,10 +115,28 @@ class Config(BaseModel):
             raise ValueError("chunk_suffix must be non-empty and not .part (used while moving)")
         return v
 
+    @field_validator("aur", mode="before")
+    @classmethod
+    def _aur_objects(cls, v: list) -> list:
+        """A string is an AUR package. {local} and {git, branch, path} objects become the strings the build
+        records are keyed by (local:<dir>, git:<url>#<branch>::<path>), so their builds carry over."""
+        out = []
+        for e in v if isinstance(v, list) else [v]:
+            if isinstance(e, str) and e.startswith(("git:", "local:")):
+                raise ValueError(f"{e!r}: git and local entries are objects: "
+                                 "{git: <url>, branch: <branch>, path: <path>} or {local: <dir>}")
+            if isinstance(e, dict) and "local" in e:
+                e = f"local:{LocalEntry.model_validate(e).local}"
+            elif isinstance(e, dict):
+                g = GitEntry.model_validate(e)
+                e = f"git:{g.git}" + (f"#{g.branch}" if g.branch else "") + (f"::{g.path}" if g.path else "")
+            out.append(e)
+        return out
+
     @model_validator(mode="after")
     def _git_needs_extra(self) -> "Config":
         if any(e.startswith("git:") for e in self.aur) and "extra" not in self.repos:
-            raise ValueError("git: entries in aur need extra in repos (the builder installs git from extra)")
+            raise ValueError("git entries in aur need extra in repos (the builder installs git from extra)")
         return self
 
     @field_validator("upstreams")

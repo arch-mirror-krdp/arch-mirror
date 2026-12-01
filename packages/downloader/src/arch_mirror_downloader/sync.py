@@ -44,6 +44,7 @@ class Downloader:
         cfg.root.mkdir(parents=True, exist_ok=True)
         self.state = State(cfg.root / "state.db")
         self.http = client(cfg)
+        self._pace, self._next = threading.Lock(), 0.0
 
     def log(self, msg: str) -> None:
         self.console.print(f"arch-mirror-downloader: {msg}", markup=False, highlight=False, soft_wrap=True)
@@ -66,10 +67,21 @@ class Downloader:
             for b in r.iter_bytes(1 << 20):
                 h.update(b)
                 f.write(b)
+                self._throttle(len(b))
                 if self._progress is not None:
                     self._progress.advance(self._task, len(b))
         part.replace(dest)
         return h.hexdigest()
+
+    def _throttle(self, n: int) -> None:
+        """Hold this download until n more bytes fit under download_limit (shared by all threads)."""
+        if not self.cfg.download_limit:
+            return
+        with self._pace:
+            now = time.monotonic()
+            self._next = max(self._next, now) + n / self.cfg.download_limit  # idle time earns no burst
+            wait = self._next - now
+        time.sleep(wait)
 
     _progress: Progress | None = None
     _task = None
@@ -118,7 +130,9 @@ class Downloader:
             if have and s < int(have):  # mirrors lag by different amounts; never roll back
                 self.log(f"{m}: behind ({s} < {have})")
                 continue
-            if have and s == int(have) and new_state == self.state.get("aur_state", ""):
+            # last_id, not have: after a resend it names an older snapshot, and this one must still ship
+            last_id = self.state.get("last_id", "") or ""
+            if last_id.split("r")[0] == str(s) and new_state == self.state.get("aur_state", ""):
                 self.log(f"already at upstream state {s}")
                 return 0
             try:
@@ -192,7 +206,7 @@ class Downloader:
                     chunk.add(src, [FileEntry(path=f"{r}/os/x86_64/{f}", sha256=sha, size=p.stat().st_size, repo=r)])
             manifest = sorted({e.path for e in wanted} | {f"{e.path}.sig" for e in wanted} | {e.path for e in aur}
                               | {f"{r}/os/x86_64/{r}.{k}" for r in repos for k in ("db", "files")})
-            last = self.state.get("last_id", "") or ""
+            last = self.state.get("resent_from") or self.state.get("last_id", "") or ""
             sid = str(s)
             if last.split("r")[0] == sid:  # same upstream state rebuilt (AUR list or PKGBUILD changed)
                 n = int(last.split("r")[1]) if "r" in last else 1
@@ -204,6 +218,8 @@ class Downloader:
             self.state.set("last_id", sid)
             self.state.set("last_stamp", str(s))
             self.state.set("aur_state", new_state)
+            self.state.set("resent_from", None)
+            self.state.set("stale", None)
             self.state.commit()
             self.log(f"shipped snapshot {sid} (upstream {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(s))})")
             return aur_rc

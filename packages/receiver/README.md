@@ -9,7 +9,9 @@ against the chunk's `message.json`; a damaged chunk is rejected whole. Files joi
 copy of the current snapshot. Once a snapshot's last chunk is in, it drops files the new state no
 longer has, verifies every package against its repo database, writes `index.html`, `style.css`
 and `snapshot.json`, and only then switches `root/current`. Clients never see a half-updated
-mirror. Chunks can come in any order; one made for a snapshot that isn't here yet waits.
+mirror. Chunks can come in any order; one made for a snapshot that isn't here yet waits. A chunk
+the downloader resent (`arch-mirror-downloader resend`) is marked stale and never applied, even if
+it turns up late.
 
 Which chunks were applied is kept in `root/receiver.db` (by name, size and mtime), along with a
 checksum cache keyed by inode, so no file is hashed twice. A chunk that is still being copied in

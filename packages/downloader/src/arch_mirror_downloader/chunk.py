@@ -9,6 +9,7 @@ rows are written only after the chunk holding them has been moved to the outbox.
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import sqlite3
@@ -66,12 +67,38 @@ def reset(cfg: Config, state: State, aur: bool) -> None:
     """Forget what was shipped: the next sync sends everything again, as a full snapshot."""
     state.db.execute("DELETE FROM moved")
     state.db.execute("DELETE FROM pending")
-    for k in ("last_id", "last_stamp", "aur_state", "shipping") + (("aur_builds",) if aur else ()):
+    for k in ("last_id", "last_stamp", "aur_state", "shipping", "resent_from", "stale") + (("aur_builds",) if aur else ()):
         state.set(k, None)
     state.commit()
     (cfg.root / "chunk.open").unlink(missing_ok=True)
+    shutil.rmtree(cfg.root / "messages", ignore_errors=True)  # chunks from before can't be resent
     if aur:
         shutil.rmtree(cfg.root / "aur", ignore_errors=True)
+
+
+def resend(cfg: Config, state: State, name: str) -> list[str]:
+    """Forget that chunk `name` left: the next sync sends its packages again, as they are upstream now.
+
+    The next snapshot is base full, which the receiver builds on whatever it has published, so it
+    must carry everything the receiver may lack: the lost chunk's whole snapshot (a full base drops
+    what the receiver had gathered of it) and all shipped since. Returns the chunks forgotten."""
+    Chunk(cfg, state, lambda _: None)  # finish an interrupted ship first, so its rows are in moved
+    msgs = cfg.root / "messages"
+    if not (msgs / f"{name}.json").is_file():
+        raise ValueError(f"no chunk {name} shipped (since the last reset)")
+    shipped = sorted((Message.model_validate_json(p.read_text()) for p in msgs.glob("*.json")),
+                     key=lambda m: m.chunk)
+    i = [m.chunk for m in shipped].index(name)
+    while i > 0 and shipped[i - 1].final is None:  # back to the first chunk of its snapshot
+        i -= 1
+    forget = [m.chunk for m in shipped[i:]]
+    state.db.executemany("DELETE FROM moved WHERE chunk = ?", [(c,) for c in forget])
+    # the next snapshot id must still sort after every id shipped (see sync)
+    state.set("resent_from", state.get("resent_from") or state.get("last_id"))
+    state.set("last_id", None)  # base full
+    state.set("stale", json.dumps(sorted(set(json.loads(state.get("stale", "[]") or "[]")) | set(forget))))
+    state.commit()
+    return forget
 
 
 class Chunk:
@@ -132,6 +159,14 @@ class Chunk:
 
     def ship(self, final: Final | None = None) -> str:
         """Close the chunk with its message.json, move it to the outbox, start the next one."""
+        if self.cfg.outbox_wait:  # first, so a kill while waiting leaves the open chunk as it was
+            told = False
+            while self.cfg.outbox.is_dir() and any(p.name.endswith(self.cfg.chunk_suffix)
+                                                   for p in self.cfg.outbox.iterdir()):
+                if not told:
+                    self.log(f"waiting for the outbox to empty ({self.cfg.outbox}/)")
+                    told = True
+                time.sleep(2)
         seq = int(self.state.get("seq", "0") or 0) + 1
         # the UTC time keeps names unique (and in order) even after a reset starts seq over
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -139,7 +174,8 @@ class Chunk:
         rows = self.state.db.execute(
             "SELECT path, sha256, size, repo, name, version FROM pending ORDER BY end_offset").fetchall()
         files = [FileEntry(path=r[0], sha256=r[1], size=r[2], repo=r[3], name=r[4], version=r[5]) for r in rows]
-        msg = Message(chunk=name, base=self.base, files=files, final=final).model_dump_json(indent=1).encode()
+        stale = json.loads(self.state.get("stale", "[]") or "[]")  # set by resend until its snapshot ships
+        msg = Message(chunk=name, base=self.base, files=files, final=final, stale=stale).model_dump_json(indent=1).encode()
         with open(self.path, "ab") as f:
             _member(f, MESSAGE, io.BytesIO(msg), len(msg))
             f.write(b"\0" * 1024)  # end of archive

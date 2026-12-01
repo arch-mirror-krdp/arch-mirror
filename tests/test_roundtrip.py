@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import hashlib
 import io
 import os
@@ -244,7 +245,7 @@ def _fake_build(aur: Path, name: str, version: str, depends: list[str]) -> None:
 
 def test_aur_rebuild_plan(tmp_path):
     from arch_mirror_downloader.aur import dependencies, built, plan
-    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"], aur=["tool", "plugin", "local:mine"])
+    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"], aur=["tool", "plugin", {"local": "mine"}])
     aur = tmp_path / "aur"
     _fake_build(aur, "tool", "1-1", ["glibc>=2.40", "libfoo.so=1-64"])
     _fake_build(aur, "plugin", "1-1", ["tool"])
@@ -288,3 +289,179 @@ def test_chunk_names_and_reset(env):
     r = recv(rcfg)  # base full: the receiver takes the resend; the repeat id 1000 becomes 1000r2
     assert r.current_id() == "1000r2"
     assert (rcfg.root / "snapshots/1000").is_dir()  # the published one was not replaced
+
+
+def test_resend_lost_chunk(env):
+    """A lost chunk's snapshot and all shipped since go again (as upstream has them now) as a base full
+    snapshot, which the receiver takes whatever it has, even if the chunk wasn't lost after all."""
+    from arch_mirror_downloader.chunk import resend
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    first = sorted(dcfg.outbox.iterdir())
+    mirror.pkg("core", "c5", "1.1-1")
+    mirror.publish(1001)
+    assert send(dcfg) == 0
+    second = sorted(set(dcfg.outbox.iterdir()) - set(first))
+    lost = first[1]
+    lost_pkgs = [f["name"] for f in json.loads((dcfg.root / "messages" / f"{lost.name}.json").read_text())["files"]
+                 if f["name"]]
+    lost.unlink()
+    assert recv(rcfg).current_id() == "none"  # 1000 lacks files, 1001's chunk waits for 1000
+
+    mirror.pkg("core", lost_pkgs[0], "1.2-1")  # upstream moved on meanwhile
+    mirror.publish(1002)
+    with pytest.raises(ValueError):
+        resend(dcfg, State(dcfg.root / "state.db"), "nope.blob")
+    assert resend(dcfg, State(dcfg.root / "state.db"), lost.name) == [c.name for c in first + second]
+
+    def ship() -> set[str]:
+        before = set(dcfg.outbox.iterdir())
+        assert send(dcfg) == 0
+        sent = set()
+        for c in sorted(set(dcfg.outbox.iterdir()) - before):
+            with open(c, "rb") as f:
+                f.read(4)
+                sent |= {n.rsplit("/", 1)[1].rsplit("-", 3)[0] for n in tarfile.open(fileobj=f, mode="r|").getnames()
+                         if n.endswith(".pkg.tar.zst")}
+        return sent
+    assert ship() == {f"c{i}" for i in range(6)}
+    r = recv(rcfg)
+    assert r.current_id() == "1002"
+    assert (rcfg.root / f"current/core/os/x86_64/{lost_pkgs[0]}-1.2-1-x86_64.pkg.tar.zst").is_file()
+    assert (rcfg.root / "current/core/os/x86_64/c5-1.1-1-x86_64.pkg.tar.zst").is_file()
+    assert ship() == set()  # settled
+
+    # a false alarm (the receiver has it all), upstream unchanged: still taken, under a new id
+    mirror.pkg("core", "c0", "1.3-1")
+    mirror.publish(1003)
+    assert ship() == {"c0"}
+    assert recv(rcfg).current_id() == "1003"
+    last = sorted(p.name for p in (dcfg.root / "messages").iterdir())[-1].removesuffix(".json")
+    assert resend(dcfg, State(dcfg.root / "state.db"), last) == [last]
+    assert ship() == {"c0"}
+    assert recv(rcfg).current_id() == "1003r2"
+    assert ship() == set()
+
+
+def test_lost_chunk_turns_up_after_resend(env):
+    """The lost chunk arrives after all, in the middle of the resend: the resend's chunks name it
+    stale, so it never goes in (going in would restart the receiver's copy for the old base)."""
+    from arch_mirror_downloader.chunk import resend
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    assert recv(rcfg).current_id() == "1000"
+    before = set(dcfg.outbox.iterdir())
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.1-1")
+    mirror.publish(1001)
+    assert send(dcfg) == 0
+    second = sorted(set(dcfg.outbox.iterdir()) - before)
+    hold = dcfg.outbox.parent / "hold"
+    hold.mkdir()
+    lost = second[1]
+    lost.rename(hold / lost.name)
+    assert recv(rcfg).current_id() == "1000"
+    resend(dcfg, State(dcfg.root / "state.db"), lost.name)
+    before = set(dcfg.outbox.iterdir())
+    assert send(dcfg) == 0
+    third = sorted(set(dcfg.outbox.iterdir()) - before)
+    assert len(third) >= 2
+    for c in third[1:]:
+        c.rename(hold / c.name)
+    recv(rcfg)  # the first resend chunk is in
+    (hold / lost.name).rename(lost)  # the lost one turns up
+    r = recv(rcfg)
+    assert dict(r.db.execute("SELECT name, status FROM chunks"))[lost.name] == "stale"
+    for c in third[1:]:
+        (hold / c.name).rename(c)
+    r = recv(rcfg)
+    assert r.current_id() == "1001r2"
+    # and later snapshots still go in on top of it
+    mirror.pkg("core", "c0", "1.2-1")
+    mirror.publish(1002)
+    assert send(dcfg) == 0
+    assert recv(rcfg).current_id() == "1002"
+    assert json.loads((dcfg.root / "messages" / f"{sorted(dcfg.outbox.iterdir())[-1].name}.json").read_text())["stale"] == []
+
+
+def test_download_limit(env):
+    import time
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")  # 6 x 60 KiB, plus sigs and dbs
+    mirror.publish(1000)
+    t = time.monotonic()
+    assert send(dcfg.model_copy(update={"download_limit": parse_size("200K")})) == 0
+    assert time.monotonic() - t >= 1.5  # 360 KiB at 200 KiB/s
+    assert recv(rcfg).current_id() == "1000"
+
+
+def test_outbox_wait(env, tmp_path):
+    """With outbox_wait, at most one chunk is ever in the outbox: the next waits until it's taken."""
+    import time
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    dcfg = dcfg.model_copy(update={"outbox_wait": True})
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    result: list[int] = []
+    th = threading.Thread(target=lambda: result.append(send(dcfg)))
+    th.start()
+    most = 0
+    while th.is_alive() or (dcfg.outbox.is_dir() and any(dcfg.outbox.iterdir())):
+        if dcfg.outbox.is_dir():
+            out = [p for p in dcfg.outbox.iterdir() if p.suffix == ".blob"]
+            most = max(most, len(out))
+            time.sleep(0.3)  # a slow transfer
+            for p in out:
+                p.rename(inbox / p.name)
+        time.sleep(0.05)
+    th.join()
+    assert result == [0] and most == 1 and len(list(inbox.iterdir())) >= 2
+    assert recv(rcfg.model_copy(update={"inbox": inbox})).current_id() == "1000"
+
+
+def test_git_branch_entries(tmp_path):
+    import subprocess
+    from arch_mirror_downloader.aur import entry_name, sources
+    assert entry_name("git:https://h/me/krdp.git") == ("krdp", "https://h/me/krdp.git", "", "")
+    assert entry_name("git:git@github.com:me/pkgs.git#feature/x::krdp") == \
+        ("pkgs", "git@github.com:me/pkgs.git", "krdp", "feature/x")
+    # the rebuild check follows the branch's head, not the default branch's
+    repo = tmp_path / "pkgs"
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout  # noqa: E731
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main")
+    git("checkout", "-q", "-b", "dev")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "dev")
+    git("checkout", "-q", "main")  # HEAD: the default branch, as on a real remote
+    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"],
+                  aur=[{"git": str(repo)}, {"git": str(repo), "branch": "dev"}, {"git": str(repo), "branch": "nope"}])
+    src = sources(cfg, None, print)
+    assert src[f"git:{repo}"] == git("rev-parse", "main")[:16]
+    assert src[f"git:{repo}#dev"] == git("rev-parse", "dev")[:16]
+    assert src[f"git:{repo}#nope"] == "unreachable"
+
+
+def test_aur_git_objects(tmp_path):
+    import yaml
+    from arch_mirror_downloader.config import load
+    (tmp_path / "c.yaml").write_text(yaml.safe_dump({"outbox": str(tmp_path), "aur": [
+        "pfetch", {"git": "https://h/me/pkgs.git", "branch": "feature/x", "path": "krdp"},
+        {"git": "git@github.com:me/krdp.git"}, {"local": "mine"}]}))
+    # the strings the build records are keyed by, as 0.1.1 wrote them: existing builds carry over
+    assert load(tmp_path / "c.yaml").aur == [
+        "pfetch", "git:https://h/me/pkgs.git#feature/x::krdp", "git:git@github.com:me/krdp.git", "local:mine"]
+    for bad in ({"git": "https://h/x.git", "brnach": "dev"}, {"branch": "dev"}, {"git": "https://h/x.git#dev"},
+                {"local": "a", "git": "b"}, "git:https://h/old.git", "local:mine"):
+        with pytest.raises(ValueError):
+            DConfig(outbox=tmp_path, aur=[bad])

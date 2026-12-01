@@ -14,7 +14,7 @@ import typer
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn
 
-from .chunk import State, reset as reset_state
+from .chunk import State, resend as resend_chunk, reset as reset_state
 from .config import DEFAULT_CONFIG, Config, default_yaml, load
 from .format import parse_db
 from .sync import Downloader, human
@@ -59,6 +59,21 @@ def reset(config: ConfigOpt = DEFAULT_CONFIG,
                       abort=True)
     reset_state(cfg, State(cfg.root / "state.db"), aur)
     print(f"reset: the next sync sends everything again{' and rebuilds every AUR package' if aur else ''}")
+
+
+@app.command()
+def resend(chunk: Annotated[str, typer.Argument(help="file name of the lost chunk, as it was in the outbox")],
+           config: ConfigOpt = DEFAULT_CONFIG) -> None:
+    """A chunk never reached the receiver: the next sync ships a base full snapshot with its packages
+    (in their versions upstream now), the rest of its snapshot and all shipped since."""
+    cfg = load(config)
+    lock = _lock(cfg)  # noqa: F841
+    try:
+        forgot = resend_chunk(cfg, State(cfg.root / "state.db"), Path(chunk).name)
+    except ValueError as e:
+        print(f"arch-mirror-downloader: {e}", file=sys.stderr)
+        raise typer.Exit(1)
+    print(f"resend: the next sync sends again what {', '.join(forgot)} carried")
 
 
 @app.command()
