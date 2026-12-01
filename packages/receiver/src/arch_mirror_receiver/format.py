@@ -44,6 +44,7 @@ class Message(BaseModel):
     base: str  # snapshot id the receiver must be at, or "full"
     files: list[FileEntry]
     final: Final | None = None
+    stale: list[str] = []  # chunks this snapshot replaces (resent): never apply them, even if they turn up
 
 
 def safe_member(name: str) -> bool:

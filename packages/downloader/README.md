@@ -55,7 +55,8 @@ upstream could deliver.
 `arch-mirror-downloader resend CHUNK` is for a chunk that never arrived. The next sync ships a
 base full snapshot: the receiver takes it whatever it has, building on its current snapshot. It
 carries, in their current upstream versions, every package of the lost chunk's snapshot and of
-all chunks shipped since, so it works even if the chunk did arrive after all.
+all chunks shipped since, so it works even if the chunk did arrive after all. Its chunks list the
+ones it replaces, and the receiver ignores those if they turn up later.
 
 `arch-mirror-downloader reset` forgets what was shipped: the next sync downloads and ships the
 whole mirror again, and the receiver takes it as a fresh snapshot. Use it to test, or when

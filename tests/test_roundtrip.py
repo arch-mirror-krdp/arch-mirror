@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import hashlib
 import io
 import os
@@ -293,7 +294,6 @@ def test_chunk_names_and_reset(env):
 def test_resend_lost_chunk(env):
     """A lost chunk's snapshot and all shipped since go again (as upstream has them now) as a base full
     snapshot, which the receiver takes whatever it has, even if the chunk wasn't lost after all."""
-    import json
     from arch_mirror_downloader.chunk import resend
     mirror, dcfg, rcfg = env
     for i in range(6):
@@ -344,3 +344,47 @@ def test_resend_lost_chunk(env):
     assert ship() == {"c0"}
     assert recv(rcfg).current_id() == "1003r2"
     assert ship() == set()
+
+
+def test_lost_chunk_turns_up_after_resend(env):
+    """The lost chunk arrives after all, in the middle of the resend: the resend's chunks name it
+    stale, so it never goes in (going in would restart the receiver's copy for the old base)."""
+    from arch_mirror_downloader.chunk import resend
+    mirror, dcfg, rcfg = env
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.0-1")
+    mirror.publish(1000)
+    assert send(dcfg) == 0
+    assert recv(rcfg).current_id() == "1000"
+    before = set(dcfg.outbox.iterdir())
+    for i in range(6):
+        mirror.pkg("core", f"c{i}", "1.1-1")
+    mirror.publish(1001)
+    assert send(dcfg) == 0
+    second = sorted(set(dcfg.outbox.iterdir()) - before)
+    hold = dcfg.outbox.parent / "hold"
+    hold.mkdir()
+    lost = second[1]
+    lost.rename(hold / lost.name)
+    assert recv(rcfg).current_id() == "1000"
+    resend(dcfg, State(dcfg.root / "state.db"), lost.name)
+    before = set(dcfg.outbox.iterdir())
+    assert send(dcfg) == 0
+    third = sorted(set(dcfg.outbox.iterdir()) - before)
+    assert len(third) >= 2
+    for c in third[1:]:
+        c.rename(hold / c.name)
+    recv(rcfg)  # the first resend chunk is in
+    (hold / lost.name).rename(lost)  # the lost one turns up
+    r = recv(rcfg)
+    assert dict(r.db.execute("SELECT name, status FROM chunks"))[lost.name] == "stale"
+    for c in third[1:]:
+        (hold / c.name).rename(c)
+    r = recv(rcfg)
+    assert r.current_id() == "1001r2"
+    # and later snapshots still go in on top of it
+    mirror.pkg("core", "c0", "1.2-1")
+    mirror.publish(1002)
+    assert send(dcfg) == 0
+    assert recv(rcfg).current_id() == "1002"
+    assert json.loads((dcfg.root / "messages" / f"{sorted(dcfg.outbox.iterdir())[-1].name}.json").read_text())["stale"] == []

@@ -97,6 +97,8 @@ class Receiver:
                 continue
             st = p.stat()
             row = self.db.execute("SELECT size, mtime_ns, status FROM chunks WHERE name = ?", (p.name,)).fetchone()
+            if row and row[2] == "stale":
+                continue  # a resend replaced it
             if row and row[:2] == (st.st_size, st.st_mtime_ns) and row[2] in ("ok", "bad"):
                 continue
             if time.time() - st.st_mtime < self.cfg.settle_seconds:
@@ -152,6 +154,11 @@ class Receiver:
         if got != want:
             bad = sorted(set(got) ^ set(want)) + sorted(p for p in got if p in want and got[p] != want[p])
             raise Rejected(f"files not as message.json says: {', '.join(bad[:5])}")
+        if msg.stale:  # a resend: what it replaces must never go in, whenever it turns up
+            self.db.executemany("INSERT INTO chunks (name, status, detail, at) VALUES (?, 'stale', ?, ?) "
+                                "ON CONFLICT (name) DO UPDATE SET status = 'stale', detail = excluded.detail "
+                                "WHERE status != 'ok'", [(c, f"replaced by {msg.chunk}", now()) for c in msg.stale])
+            self.db.commit()
         self._start(msg.base)
         for p, sha in got.items():
             dest = self.incoming / p

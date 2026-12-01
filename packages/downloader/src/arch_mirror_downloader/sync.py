@@ -207,6 +207,7 @@ class Downloader:
             self.state.set("last_stamp", str(s))
             self.state.set("aur_state", new_state)
             self.state.set("resent_from", None)
+            self.state.set("stale", None)
             self.state.commit()
             self.log(f"shipped snapshot {sid} (upstream {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(s))})")
             return aur_rc
