@@ -245,7 +245,7 @@ def _fake_build(aur: Path, name: str, version: str, depends: list[str]) -> None:
 
 def test_aur_rebuild_plan(tmp_path):
     from arch_mirror_downloader.aur import dependencies, built, plan
-    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"], aur=["tool", "plugin", "local:mine"])
+    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"], aur=["tool", "plugin", {"local": "mine"}])
     aur = tmp_path / "aur"
     _fake_build(aur, "tool", "1-1", ["glibc>=2.40", "libfoo.so=1-64"])
     _fake_build(aur, "plugin", "1-1", ["tool"])
@@ -444,7 +444,8 @@ def test_git_branch_entries(tmp_path):
     git("checkout", "-q", "-b", "dev")
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "dev")
     git("checkout", "-q", "main")  # HEAD: the default branch, as on a real remote
-    cfg = DConfig(outbox=tmp_path, aur=[f"git:{repo}", f"git:{repo}#dev", f"git:{repo}#nope"])
+    cfg = DConfig(outbox=tmp_path, repos=["core", "extra"],
+                  aur=[{"git": str(repo)}, {"git": str(repo), "branch": "dev"}, {"git": str(repo), "branch": "nope"}])
     src = sources(cfg, None, print)
     assert src[f"git:{repo}"] == git("rev-parse", "main")[:16]
     assert src[f"git:{repo}#dev"] == git("rev-parse", "dev")[:16]
@@ -456,9 +457,11 @@ def test_aur_git_objects(tmp_path):
     from arch_mirror_downloader.config import load
     (tmp_path / "c.yaml").write_text(yaml.safe_dump({"outbox": str(tmp_path), "aur": [
         "pfetch", {"git": "https://h/me/pkgs.git", "branch": "feature/x", "path": "krdp"},
-        {"git": "git@github.com:me/krdp.git"}, "git:https://h/old.git::sub"]}))
+        {"git": "git@github.com:me/krdp.git"}, {"local": "mine"}]}))
+    # the strings the build records are keyed by, as 0.1.1 wrote them: existing builds carry over
     assert load(tmp_path / "c.yaml").aur == [
-        "pfetch", "git:https://h/me/pkgs.git#feature/x::krdp", "git:git@github.com:me/krdp.git", "git:https://h/old.git::sub"]
-    for bad in ({"git": "https://h/x.git", "brnach": "dev"}, {"branch": "dev"}, {"git": "https://h/x.git#dev"}):
+        "pfetch", "git:https://h/me/pkgs.git#feature/x::krdp", "git:git@github.com:me/krdp.git", "local:mine"]
+    for bad in ({"git": "https://h/x.git", "brnach": "dev"}, {"branch": "dev"}, {"git": "https://h/x.git#dev"},
+                {"local": "a", "git": "b"}, "git:https://h/old.git", "local:mine"):
         with pytest.raises(ValueError):
             DConfig(outbox=tmp_path, aur=[bad])

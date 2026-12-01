@@ -23,6 +23,11 @@ def parse_size(v: int | str) -> int:
     return int(float(m[1]) * _UNITS[m[2].upper()])
 
 
+class LocalEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    local: str
+
+
 class GitEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
     git: str
@@ -68,18 +73,17 @@ class Config(BaseModel):
                                                  "took the last one). Downloading goes on meanwhile, up to batch_size.")
     aur: list[str] = Field([], description=(
         "Packages built first each run, against live upstream, in throwaway containers (in order):\n"
-        "  name                 an AUR package\n"
-        "  local:<dir>          pkgbuild_dir/<dir>/PKGBUILD\n"
-        "  git:<url>            a git repo with a PKGBUILD at the top\n"
-        "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
-        "  git:<url>#<branch>   ... from that branch, not the default one (also with ::<path>)\n"
-        "  {git: <url>, branch: <branch>, path: <path>}   the same as an object (branch, path optional)\n"
+        "  - name               an AUR package\n"
+        "  - local: <dir>       pkgbuild_dir/<dir>/PKGBUILD\n"
+        "  - git: <url>         a git repo with a PKGBUILD at the top, from its default branch\n"
+        "    branch: <branch>   ... from this branch instead (optional)\n"
+        "    path: <path>       ... in directory <path>, or written by script <path> (optional)\n"
         "AUR PKGBUILDs are code from strangers: review what you list."))
     aur_rebuild: Literal["changed", "always"] = Field("changed", description=(
         "changed: rebuild an entry only when its source changed (new AUR version, edited local dir,\n"
         "new git commit), one of its dependencies got a new version, or its last build failed.\n"
         "always: rebuild every entry on every run."))
-    pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local: entries live.")
+    pkgbuild_dir: Path = Field(Path("/etc/arch-mirror-downloader/pkgbuilds"), description="Where local entries live.")
     docker: str = Field("docker", description="Container runtime for AUR builds.")
     builder_image: str = Field("docker.io/archlinux/archlinux:base-devel",
                                description="Builder base image (an Arch base-devel image).")
@@ -114,10 +118,16 @@ class Config(BaseModel):
     @field_validator("aur", mode="before")
     @classmethod
     def _aur_objects(cls, v: list) -> list:
-        """{git, branch, path} objects become git:<url>#<branch>::<path>, the form the build records use."""
+        """A string is an AUR package. {local} and {git, branch, path} objects become the strings the build
+        records are keyed by (local:<dir>, git:<url>#<branch>::<path>), so their builds carry over."""
         out = []
         for e in v if isinstance(v, list) else [v]:
-            if isinstance(e, dict):
+            if isinstance(e, str) and e.startswith(("git:", "local:")):
+                raise ValueError(f"{e!r}: git and local entries are objects: "
+                                 "{git: <url>, branch: <branch>, path: <path>} or {local: <dir>}")
+            if isinstance(e, dict) and "local" in e:
+                e = f"local:{LocalEntry.model_validate(e).local}"
+            elif isinstance(e, dict):
                 g = GitEntry.model_validate(e)
                 e = f"git:{g.git}" + (f"#{g.branch}" if g.branch else "") + (f"::{g.path}" if g.path else "")
             out.append(e)
@@ -126,7 +136,7 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def _git_needs_extra(self) -> "Config":
         if any(e.startswith("git:") for e in self.aur) and "extra" not in self.repos:
-            raise ValueError("git: entries in aur need extra in repos (the builder installs git from extra)")
+            raise ValueError("git entries in aur need extra in repos (the builder installs git from extra)")
         return self
 
     @field_validator("upstreams")
