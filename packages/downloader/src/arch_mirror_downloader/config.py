@@ -23,6 +23,20 @@ def parse_size(v: int | str) -> int:
     return int(float(m[1]) * _UNITS[m[2].upper()])
 
 
+class GitEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    git: str
+    branch: str = ""
+    path: str = ""
+
+    @field_validator("git")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        if not v or "#" in v or "::" in v:
+            raise ValueError("a git url, without # or ::")
+        return v
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
@@ -59,6 +73,7 @@ class Config(BaseModel):
         "  git:<url>            a git repo with a PKGBUILD at the top\n"
         "  git:<url>::<path>    ... in directory <path>, or written by script <path>\n"
         "  git:<url>#<branch>   ... from that branch, not the default one (also with ::<path>)\n"
+        "  {git: <url>, branch: <branch>, path: <path>}   the same as an object (branch, path optional)\n"
         "AUR PKGBUILDs are code from strangers: review what you list."))
     aur_rebuild: Literal["changed", "always"] = Field("changed", description=(
         "changed: rebuild an entry only when its source changed (new AUR version, edited local dir,\n"
@@ -95,6 +110,18 @@ class Config(BaseModel):
         if not v or v.endswith(".part"):
             raise ValueError("chunk_suffix must be non-empty and not .part (used while moving)")
         return v
+
+    @field_validator("aur", mode="before")
+    @classmethod
+    def _aur_objects(cls, v: list) -> list:
+        """{git, branch, path} objects become git:<url>#<branch>::<path>, the form the build records use."""
+        out = []
+        for e in v if isinstance(v, list) else [v]:
+            if isinstance(e, dict):
+                g = GitEntry.model_validate(e)
+                e = f"git:{g.git}" + (f"#{g.branch}" if g.branch else "") + (f"::{g.path}" if g.path else "")
+            out.append(e)
+        return out
 
     @model_validator(mode="after")
     def _git_needs_extra(self) -> "Config":

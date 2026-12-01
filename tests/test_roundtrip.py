@@ -449,3 +449,16 @@ def test_git_branch_entries(tmp_path):
     assert src[f"git:{repo}"] == git("rev-parse", "main")[:16]
     assert src[f"git:{repo}#dev"] == git("rev-parse", "dev")[:16]
     assert src[f"git:{repo}#nope"] == "unreachable"
+
+
+def test_aur_git_objects(tmp_path):
+    import yaml
+    from arch_mirror_downloader.config import load
+    (tmp_path / "c.yaml").write_text(yaml.safe_dump({"outbox": str(tmp_path), "aur": [
+        "pfetch", {"git": "https://h/me/pkgs.git", "branch": "feature/x", "path": "krdp"},
+        {"git": "git@github.com:me/krdp.git"}, "git:https://h/old.git::sub"]}))
+    assert load(tmp_path / "c.yaml").aur == [
+        "pfetch", "git:https://h/me/pkgs.git#feature/x::krdp", "git:git@github.com:me/krdp.git", "git:https://h/old.git::sub"]
+    for bad in ({"git": "https://h/x.git", "brnach": "dev"}, {"branch": "dev"}, {"git": "https://h/x.git#dev"}):
+        with pytest.raises(ValueError):
+            DConfig(outbox=tmp_path, aur=[bad])
